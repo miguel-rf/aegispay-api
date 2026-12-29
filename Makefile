@@ -17,8 +17,11 @@ init-env:
 	@if [ -f .env ]; then \
 		echo ".env already exists — remove it first if you want to regenerate secrets."; \
 	else \
-		printf "POSTGRES_ADMIN_PASSWORD=%s\nPOSTGRES_APP_PASSWORD=%s\nAEGISPAY_JWT_SECRET=%s\n" \
-			"$$(openssl rand -hex 20)" "$$(openssl rand -hex 20)" "$$(openssl rand -hex 32)" > .env; \
+		{ \
+			printf '%s=%s\n' POSTGRES_ADMIN_PASSWORD "$$(openssl rand -hex 20)"; \
+			printf '%s=%s\n' POSTGRES_APP_PASSWORD "$$(openssl rand -hex 20)"; \
+			printf '%s=%s\n' AEGISPAY_JWT_SECRET "$$(openssl rand -hex 32)"; \
+		} > .env; \
 		chmod 600 .env; \
 		echo "Generated .env with random local development credentials (ignored by Git and Docker)."; \
 	fi

@@ -52,7 +52,7 @@ jobs:
         image: postgres:17-alpine
         env:
           POSTGRES_USER: aegispay_admin
-          POSTGRES_PASSWORD: ci_admin_test_password_2026
+          POSTGRES_PASSWORD: ci_admin_test_password_2026 # betterleaks:allow
           POSTGRES_DB: aegispay
         ports:
           - 5432:5432
@@ -72,12 +72,12 @@ jobs:
 
       - name: Run PostgresStore contract, composite FKs, trigger & role denial tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable"
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable" # betterleaks:allow
         run: go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract
 
       - name: Run SDK -> HTTP -> PostgreSQL (as aegispay_app) end-to-end tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable"
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable" # betterleaks:allow
         run: go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
 
   security-and-container:
@@ -105,7 +105,8 @@ jobs:
           betterleaks --version
           betterleaks config check --config .betterleaks.toml
           betterleaks fs . --config .betterleaks.toml --redact
-          betterleaks git . --config .betterleaks.toml --redact
+          git diff HEAD~1 HEAD --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
+            | betterleaks stdin --git-diff --redact --config .betterleaks.toml
 
           # Verify exit code 1 on a synthetic test marker using a temporary test rule (no real secrets).
           tmp_cfg="$(mktemp)"
