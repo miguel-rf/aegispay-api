@@ -137,6 +137,19 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 			return
 		}
+		if !s.acquireMerchantSlot(claims.MerchantID) {
+			s.logger.Warn("security.rate_limited",
+				"merchant_id", claims.MerchantID,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"remote_addr", r.RemoteAddr,
+			)
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "too_many_requests", "too many concurrent requests for merchant")
+			return
+		}
+		defer s.releaseMerchantSlot(claims.MerchantID)
+
 		ctx := auth.ContextWithMerchantID(r.Context(), claims.MerchantID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -186,19 +199,6 @@ func (s *Server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 	// Single end-to-end budget covering body parsing and DB transaction.
 	ctx, cancel := context.WithTimeout(r.Context(), paymentTimeout)
 	defer cancel()
-
-	if !s.acquireMerchantSlot(merchantID) {
-		s.logger.Warn("security.rate_limited",
-			"merchant_id", merchantID,
-			"method", r.Method,
-			"path", r.URL.Path,
-			"remote_addr", r.RemoteAddr,
-		)
-		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusTooManyRequests, "too_many_requests", "too many concurrent payment requests for merchant")
-		return
-	}
-	defer s.releaseMerchantSlot(merchantID)
 
 	idempotencyKey, err := ledger.ValidateIdempotencyKey(r.Header.Get(HeaderIdempotencyKey))
 	if err != nil {
