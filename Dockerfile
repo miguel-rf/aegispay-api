@@ -1,14 +1,17 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Reproducible static Go build (no CGO, stripped debug symbols)
+# Stage 1: Reproducible static Go build (no CGO, stripped symbols, mandatory go.sum)
 FROM golang:1.27-bookworm AS builder
 
 WORKDIR /src
 
-COPY go.mod go.sum* ./
-RUN go mod download
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
 
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY migrations/ ./migrations/
+COPY pkg/ ./pkg/
 
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -16,8 +19,8 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
  && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /out/aegispay-cli ./cmd/aegispay-cli
 
-# Stage 2: Minimal distroless runtime (no shell, no curl, no package manager, non-root UID 65532)
-FROM gcr.io/distroless/static-debian12:nonroot
+# Stage 2: Maintained minimal distroless runtime (Debian 13 Trixie, no shell, non-root UID 65532)
+FROM gcr.io/distroless/static-debian13:nonroot
 
 WORKDIR /
 COPY --from=builder /out/aegispay-api /aegispay-api

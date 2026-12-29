@@ -3,15 +3,19 @@ package ledger
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
 
 const (
+	ReservedMerchantID = "SYSTEM"
+
 	AccountTypeSystemTreasury = "SYSTEM_TREASURY"
 	AccountTypeOperating      = "OPERATING"
 	AccountTypeSettlement     = "SETTLEMENT"
@@ -20,18 +24,37 @@ const (
 	DirectionCredit = "CREDIT"
 
 	PaymentStatusPosted = "POSTED"
+
+	MaxIdempotencyKeyRunes = 128
+	MaxReferenceRunes      = 128
+
+	DefaultAuditLimit = 50
+	MaxAuditLimit     = 200
 )
 
 var (
 	ErrNotFound              = errors.New("resource not found")
+	ErrReservedMerchant      = errors.New("merchant_id SYSTEM is reserved")
 	ErrInsufficientFunds     = errors.New("insufficient funds")
 	ErrInvalidAmount         = errors.New("amount_cents must be greater than zero")
 	ErrInvalidCurrency       = errors.New("currency must be a 3-letter ISO code")
+	ErrInvalidReference      = errors.New("reference must not exceed 128 characters")
 	ErrCurrencyMismatch      = errors.New("account currency does not match payment currency")
 	ErrSameAccount           = errors.New("source and destination accounts must differ")
 	ErrIdempotencyConflict   = errors.New("idempotency key reused with different payment parameters")
 	ErrMissingIdempotencyKey = errors.New("Idempotency-Key header is required")
+	ErrIdempotencyKeyTooLong = errors.New("Idempotency-Key header must not exceed 128 characters")
 )
+
+// IsReservedMerchant reports whether merchantID matches the reserved SYSTEM identifier.
+func IsReservedMerchant(merchantID string) bool {
+	return strings.EqualFold(strings.TrimSpace(merchantID), ReservedMerchantID)
+}
+
+// TreasuryAccountID derives the deterministic SYSTEM_TREASURY UUID for a currency.
+func TreasuryAccountID(currency string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("aegispay-treasury-"+strings.ToUpper(strings.TrimSpace(currency))))
+}
 
 // Account represents a ledger account whose balance is tracked in integer minor units (cents).
 type Account struct {
@@ -43,7 +66,7 @@ type Account struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// Payment represents an immutable posted transfer between two accounts.
+// Payment represents an immutable posted transfer between two accounts owned by the same merchant.
 type Payment struct {
 	ID                   uuid.UUID `json:"id"`
 	MerchantID           string    `json:"merchant_id"`
@@ -70,20 +93,20 @@ type LedgerEntry struct {
 	CreatedAt         time.Time `json:"created_at"`
 }
 
-// AuditEvent is an append-only traceability record for security and regulatory auditing.
+// AuditEvent is a transactional traceability record whose metadata preserves exact JSON encoding.
 type AuditEvent struct {
-	ID             uuid.UUID      `json:"id"`
-	MerchantID     string         `json:"merchant_id"`
-	Actor          string         `json:"actor"`
-	Action         string         `json:"action"`
-	ResourceType   string         `json:"resource_type"`
-	ResourceID     string         `json:"resource_id"`
-	IdempotencyKey string         `json:"idempotency_key,omitempty"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
+	ID             uuid.UUID       `json:"id"`
+	MerchantID     string          `json:"merchant_id"`
+	Actor          string          `json:"actor"`
+	Action         string          `json:"action"`
+	ResourceType   string          `json:"resource_type"`
+	ResourceID     string          `json:"resource_id"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
 }
 
-// CreatePaymentRequest is the merchant input payload for executing a transfer.
+// CreatePaymentRequest is the merchant input payload for executing an internal transfer.
 type CreatePaymentRequest struct {
 	SourceAccountID      uuid.UUID `json:"source_account_id"`
 	DestinationAccountID uuid.UUID `json:"destination_account_id"`
@@ -92,7 +115,7 @@ type CreatePaymentRequest struct {
 	Reference            string    `json:"reference,omitempty"`
 }
 
-// Validate normalizes and checks domain invariants on a payment request.
+// Validate normalizes and strictly checks domain invariants without silently truncating input.
 func (r *CreatePaymentRequest) Validate() error {
 	if r.AmountCents <= 0 {
 		return ErrInvalidAmount
@@ -113,8 +136,8 @@ func (r *CreatePaymentRequest) Validate() error {
 		return ErrSameAccount
 	}
 	r.Reference = strings.TrimSpace(r.Reference)
-	if len(r.Reference) > 128 {
-		r.Reference = r.Reference[:128]
+	if !utf8.ValidString(r.Reference) || utf8.RuneCountInString(r.Reference) > MaxReferenceRunes {
+		return ErrInvalidReference
 	}
 	return nil
 }
@@ -137,4 +160,53 @@ func (r CreatePaymentRequest) CanonicalHash() string {
 type PaymentResult struct {
 	Payment  Payment `json:"payment"`
 	Replayed bool    `json:"replayed"`
+}
+
+// ReconciliationReport summarizes full accounting integrity across transactions, payments, and account balances.
+type ReconciliationReport struct {
+	UnbalancedTransactions     int `json:"unbalanced_transactions"`
+	OrphanOrMismatchedPayments int `json:"orphan_or_mismatched_payments"`
+	AccountBalanceMismatches   int `json:"account_balance_mismatches"`
+}
+
+// OK returns true only when every double-entry, payment-leg, and account-balance check passes.
+func (r ReconciliationReport) OK() bool {
+	return r.UnbalancedTransactions == 0 &&
+		r.OrphanOrMismatchedPayments == 0 &&
+		r.AccountBalanceMismatches == 0
+}
+
+// ValidateIdempotencyKey enforces presence and rune length bounds.
+func ValidateIdempotencyKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return "", ErrMissingIdempotencyKey
+	}
+	if !utf8.ValidString(key) || utf8.RuneCountInString(key) > MaxIdempotencyKeyRunes {
+		return "", ErrIdempotencyKeyTooLong
+	}
+	return key, nil
+}
+
+// NormalizePagination bounds limit/offset to prevent unbounded memory consumption.
+func NormalizePagination(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = DefaultAuditLimit
+	}
+	if limit > MaxAuditLimit {
+		limit = MaxAuditLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+func cloneRawJSON(in json.RawMessage) json.RawMessage {
+	if len(in) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	cp := make([]byte, len(in))
+	copy(cp, in)
+	return json.RawMessage(cp)
 }

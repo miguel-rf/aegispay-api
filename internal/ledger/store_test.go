@@ -3,14 +3,15 @@ package ledger
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 )
 
-// runLedgerContractSuite verifies all security, concurrency, idempotency, and double-entry invariants
-// against any Store implementation (both MemoryStore and PostgresStore).
+// runLedgerContractSuite verifies all security, concurrency, idempotency, tenant isolation,
+// UTF-8 validation, pagination, and reconciliation invariants against any Store implementation.
 func runLedgerContractSuite(t *testing.T, store Store) {
 	t.Helper()
 	ctx := context.Background()
@@ -22,10 +23,24 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 	if err != nil {
 		t.Fatalf("seed merchant A failed: %v", err)
 	}
-	opB, _, err := store.SeedMerchant(ctx, merchantB, 50_000, "EUR")
+	opB, setB, err := store.SeedMerchant(ctx, merchantB, 50_000, "EUR")
 	if err != nil {
 		t.Fatalf("seed merchant B failed: %v", err)
 	}
+
+	t.Run("ReservedSystemMerchantRejected", func(t *testing.T) {
+		if _, _, err := store.SeedMerchant(ctx, "SYSTEM", 1_000, "EUR"); !errors.Is(err, ErrReservedMerchant) {
+			t.Fatalf("expected ErrReservedMerchant on SeedMerchant(SYSTEM), got %v", err)
+		}
+		if _, err := store.CreatePayment(ctx, "SYSTEM", "sys-key-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opA,
+			DestinationAccountID: setA,
+			AmountCents:          100,
+			Currency:             "EUR",
+		}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound on CreatePayment(SYSTEM), got %v", err)
+		}
+	})
 
 	t.Run("ConcurrentIdempotentRetriesChargeOnce", func(t *testing.T) {
 		const workers = 20
@@ -71,28 +86,102 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 		}
 		wg.Wait()
 
-		if created != 1 {
-			t.Fatalf("expected exactly 1 original posting, got %d (replayed=%d)", created, replayed)
-		}
-		if replayed != workers-1 {
-			t.Fatalf("expected %d replayed responses, got %d", workers-1, replayed)
+		if created != 1 || replayed != workers-1 {
+			t.Fatalf("expected created=1 replayed=%d, got created=%d replayed=%d", workers-1, created, replayed)
 		}
 
-		accounts, err := store.ListAccounts(ctx, merchantA)
-		if err != nil {
-			t.Fatalf("ListAccounts failed: %v", err)
-		}
-		var opBal, setBal int64
-		for _, a := range accounts {
-			if a.ID == opA {
-				opBal = a.BalanceCents
-			}
-			if a.ID == setA {
-				setBal = a.BalanceCents
-			}
-		}
+		opBal, setBal := accountBalances(t, store, merchantA, opA, setA)
 		if opBal != 87_500 || setBal != 12_500 {
 			t.Fatalf("unexpected balances after single 125.00 EUR charge: operating=%d settlement=%d", opBal, setBal)
+		}
+
+		events, err := store.ListAuditEvents(ctx, merchantA, 50, 0)
+		if err != nil {
+			t.Fatalf("ListAuditEvents failed: %v", err)
+		}
+		postedCount := 0
+		for _, ev := range events {
+			if ev.Action == "payment.posted" && ev.ResourceID == paymentID.String() {
+				postedCount++
+			}
+		}
+		if postedCount != 1 {
+			t.Fatalf("expected exactly 1 payment.posted audit event for %s, got %d", paymentID, postedCount)
+		}
+	})
+
+	t.Run("SameIdempotencyKeyAcrossMerchantsIsIndependent", func(t *testing.T) {
+		sharedKey := "shared-idem-" + uuid.NewString()
+		resA, err := store.CreatePayment(ctx, merchantA, sharedKey, CreatePaymentRequest{
+			SourceAccountID:      opA,
+			DestinationAccountID: setA,
+			AmountCents:          500,
+			Currency:             "EUR",
+			Reference:            "merchant-a-ref",
+		})
+		if err != nil {
+			t.Fatalf("merchant A payment failed: %v", err)
+		}
+		resB, err := store.CreatePayment(ctx, merchantB, sharedKey, CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setB,
+			AmountCents:          500,
+			Currency:             "EUR",
+			Reference:            "merchant-b-ref",
+		})
+		if err != nil {
+			t.Fatalf("merchant B payment with same key failed: %v", err)
+		}
+		if resA.Payment.ID == resB.Payment.ID || resB.Replayed {
+			t.Fatalf("expected independent payments for distinct merchants sharing an idempotency key")
+		}
+	})
+
+	t.Run("ConcurrentDistinctKeysRespectBalance", func(t *testing.T) {
+		merchantC := "merchant-c-" + uuid.NewString()[:8]
+		opC, setC, err := store.SeedMerchant(ctx, merchantC, 10_000, "EUR")
+		if err != nil {
+			t.Fatalf("seed merchant C failed: %v", err)
+		}
+
+		const workers = 15
+		var (
+			wg           sync.WaitGroup
+			mu           sync.Mutex
+			succeeded    int
+			insufficient int
+		)
+
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				_, err := store.CreatePayment(ctx, merchantC, "distinct-"+uuid.NewString(), CreatePaymentRequest{
+					SourceAccountID:      opC,
+					DestinationAccountID: setC,
+					AmountCents:          1_000,
+					Currency:             "EUR",
+				})
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case err == nil:
+					succeeded++
+				case errors.Is(err, ErrInsufficientFunds):
+					insufficient++
+				default:
+					t.Errorf("unexpected error during balance contention: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		if succeeded != 10 || insufficient != 5 {
+			t.Fatalf("expected 10 succeeded and 5 insufficient funds, got succeeded=%d insufficient=%d", succeeded, insufficient)
+		}
+		opBal, setBal := accountBalances(t, store, merchantC, opC, setC)
+		if opBal != 0 || setBal != 10_000 {
+			t.Fatalf("expected operating=0 settlement=10000, got operating=%d settlement=%d", opBal, setBal)
 		}
 	})
 
@@ -111,15 +200,68 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 
 		reqDifferentAmount := req1
 		reqDifferentAmount.AmountCents = 2_000
-		_, err := store.CreatePayment(ctx, merchantA, idemKey, reqDifferentAmount)
-		if !errors.Is(err, ErrIdempotencyConflict) {
+		if _, err := store.CreatePayment(ctx, merchantA, idemKey, reqDifferentAmount); !errors.Is(err, ErrIdempotencyConflict) {
 			t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 		}
 	})
 
-	t.Run("AntiBOLAEnforcedAcrossMerchants", func(t *testing.T) {
-		// Merchant A creates a valid payment.
-		res, err := store.CreatePayment(ctx, merchantA, "bola-test-"+uuid.NewString(), CreatePaymentRequest{
+	t.Run("TenantOwnershipAndTreasuryRejection", func(t *testing.T) {
+		opABefore, setABefore := accountBalances(t, store, merchantA, opA, setA)
+		opBBefore, setBBefore := accountBalances(t, store, merchantB, opB, setB)
+
+		// 1. Foreign source account.
+		_, err := store.CreatePayment(ctx, merchantB, "foreign-src-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opA,
+			DestinationAccountID: setB,
+			AmountCents:          100,
+			Currency:             "EUR",
+		})
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for foreign source account, got %v", err)
+		}
+
+		// 2. Foreign destination account.
+		_, err = store.CreatePayment(ctx, merchantB, "foreign-dst-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setA,
+			AmountCents:          100,
+			Currency:             "EUR",
+		})
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for foreign destination account, got %v", err)
+		}
+
+		// 3. SYSTEM_TREASURY account as destination (predictable UUID).
+		_, err = store.CreatePayment(ctx, merchantB, "treasury-dst-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: TreasuryAccountID("EUR"),
+			AmountCents:          100,
+			Currency:             "EUR",
+		})
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for SYSTEM_TREASURY destination, got %v", err)
+		}
+
+		// 4. Nonexistent account UUID.
+		_, err = store.CreatePayment(ctx, merchantB, "missing-dst-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: uuid.New(),
+			AmountCents:          100,
+			Currency:             "EUR",
+		})
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for nonexistent destination, got %v", err)
+		}
+
+		// Verify zero balance changes after all rejected attempts.
+		opAAfter, setAAfter := accountBalances(t, store, merchantA, opA, setA)
+		opBAfter, setBAfter := accountBalances(t, store, merchantB, opB, setB)
+		if opABefore != opAAfter || setABefore != setAAfter || opBBefore != opBAfter || setBBefore != setBAfter {
+			t.Fatalf("balances changed after rejected unauthorized transfers")
+		}
+
+		// 5. Cross-merchant GetPayment rejected with ErrNotFound.
+		res, err := store.CreatePayment(ctx, merchantA, "bola-read-"+uuid.NewString(), CreatePaymentRequest{
 			SourceAccountID:      opA,
 			DestinationAccountID: setA,
 			AmountCents:          500,
@@ -129,29 +271,15 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 		if err != nil {
 			t.Fatalf("setup payment failed: %v", err)
 		}
-
-		// Merchant B attempts to read Merchant A's payment (OWASP API1:2023).
 		if _, err := store.GetPayment(ctx, merchantB, res.Payment.ID); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("BOLA vulnerability: merchant B read merchant A payment, got err=%v", err)
-		}
-
-		// Merchant B attempts to debit Merchant A's operating account.
-		_, err = store.CreatePayment(ctx, merchantB, "bola-debit-"+uuid.NewString(), CreatePaymentRequest{
-			SourceAccountID:      opA,
-			DestinationAccountID: opB,
-			AmountCents:          100,
-			Currency:             "EUR",
-			Reference:            "unauthorized-debit",
-		})
-		if !errors.Is(err, ErrNotFound) {
-			t.Fatalf("BOLA vulnerability: merchant B debited merchant A account, got err=%v", err)
 		}
 	})
 
 	t.Run("RejectsInsufficientFundsAndInvalidAmounts", func(t *testing.T) {
 		_, err := store.CreatePayment(ctx, merchantB, "overdraft-"+uuid.NewString(), CreatePaymentRequest{
 			SourceAccountID:      opB,
-			DestinationAccountID: setA,
+			DestinationAccountID: setB,
 			AmountCents:          999_999,
 			Currency:             "EUR",
 		})
@@ -161,7 +289,7 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 
 		_, err = store.CreatePayment(ctx, merchantB, "negative-"+uuid.NewString(), CreatePaymentRequest{
 			SourceAccountID:      opB,
-			DestinationAccountID: setA,
+			DestinationAccountID: setB,
 			AmountCents:          -100,
 			Currency:             "EUR",
 		})
@@ -170,26 +298,195 @@ func runLedgerContractSuite(t *testing.T, store Store) {
 		}
 	})
 
-	t.Run("DoubleEntryInvariantAndAuditTrail", func(t *testing.T) {
-		sum, err := store.VerifyDoubleEntryInvariant(ctx)
-		if err != nil {
-			t.Fatalf("VerifyDoubleEntryInvariant failed: %v", err)
-		}
-		if sum != 0 {
-			t.Fatalf("double-entry invariant broken: expected sum 0, got %d", sum)
+	t.Run("ReferenceUTF8BoundariesAndIdempotencyKeyLength", func(t *testing.T) {
+		// 127 ASCII runes: valid.
+		ref127 := strings.Repeat("a", 127)
+		if _, err := store.CreatePayment(ctx, merchantB, "ref-127-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setB,
+			AmountCents:          10,
+			Currency:             "EUR",
+			Reference:            ref127,
+		}); err != nil {
+			t.Fatalf("expected 127-rune reference to succeed, got %v", err)
 		}
 
-		events, err := store.ListAuditEvents(ctx, merchantA)
+		// 128 runes ending with multibyte UTF-8 'é' (129 bytes): valid and never truncated.
+		ref128UTF8 := strings.Repeat("a", 127) + "é"
+		res, err := store.CreatePayment(ctx, merchantB, "ref-128-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setB,
+			AmountCents:          10,
+			Currency:             "EUR",
+			Reference:            ref128UTF8,
+		})
 		if err != nil {
-			t.Fatalf("ListAuditEvents failed: %v", err)
+			t.Fatalf("expected 128-rune UTF-8 reference to succeed, got %v", err)
 		}
-		if len(events) < 3 {
-			t.Fatalf("expected audit trail records for merchant A, got %d", len(events))
+		if res.Payment.Reference != ref128UTF8 {
+			t.Fatalf("expected reference preserved intact, got %q", res.Payment.Reference)
+		}
+
+		// 129 runes: rejected cleanly with ErrInvalidReference.
+		ref129 := strings.Repeat("a", 128) + "é"
+		if _, err := store.CreatePayment(ctx, merchantB, "ref-129-"+uuid.NewString(), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setB,
+			AmountCents:          10,
+			Currency:             "EUR",
+			Reference:            ref129,
+		}); !errors.Is(err, ErrInvalidReference) {
+			t.Fatalf("expected ErrInvalidReference for 129 runes, got %v", err)
+		}
+
+		// 129-rune Idempotency-Key: rejected with ErrIdempotencyKeyTooLong.
+		if _, err := store.CreatePayment(ctx, merchantB, strings.Repeat("k", 129), CreatePaymentRequest{
+			SourceAccountID:      opB,
+			DestinationAccountID: setB,
+			AmountCents:          10,
+			Currency:             "EUR",
+		}); !errors.Is(err, ErrIdempotencyKeyTooLong) {
+			t.Fatalf("expected ErrIdempotencyKeyTooLong, got %v", err)
 		}
 	})
+
+	t.Run("AuditEventsPaginationAndMetadataIsolation", func(t *testing.T) {
+		page1, err := store.ListAuditEvents(ctx, merchantA, 2, 0)
+		if err != nil {
+			t.Fatalf("page1 failed: %v", err)
+		}
+		page2, err := store.ListAuditEvents(ctx, merchantA, 2, 2)
+		if err != nil {
+			t.Fatalf("page2 failed: %v", err)
+		}
+		if len(page1) != 2 || len(page2) == 0 {
+			t.Fatalf("expected paginated audit events, got len(page1)=%d len(page2)=%d", len(page1), len(page2))
+		}
+		if page1[0].ID == page2[0].ID {
+			t.Fatalf("expected distinct pages, got overlapping event %s", page1[0].ID)
+		}
+		// Mutate returned Metadata slice and confirm stored metadata is unaffected.
+		original := string(page1[0].Metadata)
+		if len(page1[0].Metadata) > 0 {
+			page1[0].Metadata[0] = 'X'
+		}
+		recheck, err := store.ListAuditEvents(ctx, merchantA, 1, 0)
+		if err != nil {
+			t.Fatalf("recheck failed: %v", err)
+		}
+		if string(recheck[0].Metadata) != original {
+			t.Fatalf("metadata slice was shared across reads")
+		}
+	})
+
+	t.Run("FullAccountingReconciliation", func(t *testing.T) {
+		report, err := store.ReconcileLedger(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileLedger failed: %v", err)
+		}
+		if !report.OK() {
+			t.Fatalf("reconciliation failed: %+v", report)
+		}
+	})
+}
+
+func accountBalances(t *testing.T, store Store, merchantID string, opID, setID uuid.UUID) (int64, int64) {
+	t.Helper()
+	accounts, err := store.ListAccounts(context.Background(), merchantID)
+	if err != nil {
+		t.Fatalf("ListAccounts failed: %v", err)
+	}
+	var opBal, setBal int64
+	for _, a := range accounts {
+		if a.ID == opID {
+			opBal = a.BalanceCents
+		}
+		if a.ID == setID {
+			setBal = a.BalanceCents
+		}
+	}
+	return opBal, setBal
 }
 
 func TestMemoryStoreContract(t *testing.T) {
 	store := NewMemoryStore()
 	runLedgerContractSuite(t, store)
+}
+
+func TestReconcileLedgerDetectsCorruption(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Detects invented account balance (+1,000,000 EUR without ledger entries).
+	t.Run("InventedAccountBalance", func(t *testing.T) {
+		m := NewMemoryStore()
+		opID, _, err := m.SeedMerchant(ctx, "m-corrupt-1", 10_000, "EUR")
+		if err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+		acc := m.accounts[opID]
+		acc.BalanceCents += 100_000_000
+		m.accounts[opID] = acc
+
+		report, err := m.ReconcileLedger(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileLedger failed: %v", err)
+		}
+		if report.OK() || report.AccountBalanceMismatches == 0 {
+			t.Fatalf("expected AccountBalanceMismatches > 0, got %+v", report)
+		}
+	})
+
+	// 2. Detects compensating errors across two transactions whose global sum equals 0.
+	t.Run("CompensatingCrossTransactionErrors", func(t *testing.T) {
+		m := NewMemoryStore()
+		opID, setID, err := m.SeedMerchant(ctx, "m-corrupt-2", 10_000, "EUR")
+		if err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+		txA := uuid.New()
+		txB := uuid.New()
+		// txA sums -100, txB sums +100 -> global sum is 0, yet both transactions are unbalanced.
+		m.entries = append(m.entries,
+			LedgerEntry{ID: uuid.New(), TransactionID: txA, AccountID: opID, Direction: DirectionDebit, AmountCents: 150, SignedAmountCents: -150, Currency: "EUR"},
+			LedgerEntry{ID: uuid.New(), TransactionID: txA, AccountID: setID, Direction: DirectionCredit, AmountCents: 50, SignedAmountCents: 50, Currency: "EUR"},
+			LedgerEntry{ID: uuid.New(), TransactionID: txB, AccountID: opID, Direction: DirectionDebit, AmountCents: 100, SignedAmountCents: -100, Currency: "EUR"},
+			LedgerEntry{ID: uuid.New(), TransactionID: txB, AccountID: setID, Direction: DirectionCredit, AmountCents: 200, SignedAmountCents: 200, Currency: "EUR"},
+		)
+
+		report, err := m.ReconcileLedger(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileLedger failed: %v", err)
+		}
+		if report.OK() || report.UnbalancedTransactions != 2 {
+			t.Fatalf("expected UnbalancedTransactions=2, got %+v", report)
+		}
+	})
+
+	// 3. Detects orphan payment with no ledger entries.
+	t.Run("OrphanPaymentWithoutEntries", func(t *testing.T) {
+		m := NewMemoryStore()
+		opID, setID, err := m.SeedMerchant(ctx, "m-corrupt-3", 10_000, "EUR")
+		if err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+		orphanID := uuid.New()
+		m.payments[orphanID] = Payment{
+			ID:                   orphanID,
+			MerchantID:           "m-corrupt-3",
+			IdempotencyKey:       "orphan-key",
+			SourceAccountID:      opID,
+			DestinationAccountID: setID,
+			AmountCents:          500,
+			Currency:             "EUR",
+			Status:               PaymentStatusPosted,
+		}
+
+		report, err := m.ReconcileLedger(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileLedger failed: %v", err)
+		}
+		if report.OK() || report.OrphanOrMismatchedPayments != 1 {
+			t.Fatalf("expected OrphanOrMismatchedPayments=1, got %+v", report)
+		}
+	})
 }

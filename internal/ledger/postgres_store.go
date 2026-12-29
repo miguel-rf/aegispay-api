@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,12 +15,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// PostgresStore implements Store using PostgreSQL ACID transactions, row locks, and advisory locks.
+var validPGIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{1,62}$`)
+
+// PostgresStore implements Store using PostgreSQL ACID transactions, row locks, advisory locks, and bounded query timeouts.
 type PostgresStore struct {
 	pool *pgxpool.Pool
 }
 
-// NewPostgresStore connects a connection pool and verifies database reachability.
+// NewPostgresStore connects a pooled PostgreSQL client with lock_timeout and statement_timeout guardrails.
 func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
@@ -29,6 +32,11 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	cfg.MinConns = 2
 	cfg.MaxConnLifetime = 30 * time.Minute
 	cfg.MaxConnIdleTime = 5 * time.Minute
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "3000ms"
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000ms"
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -46,11 +54,77 @@ func (s *PostgresStore) Close() {
 	s.pool.Close()
 }
 
-// ApplySchema executes the idempotent SQL DDL migration statements.
+// ApplySchema serializes DDL execution via a session advisory lock so concurrent startups never collide.
 func (s *PostgresStore) ApplySchema(ctx context.Context, schemaSQL string) error {
-	_, err := s.pool.Exec(ctx, schemaSQL)
+	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('aegispay:schema_migrate', 0))`); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended('aegispay:schema_migrate', 0))`)
+	}()
+
+	if _, err := conn.Exec(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
+	}
+	return nil
+}
+
+// EnsureAppRole creates or updates a least-privilege non-superuser runtime role
+// without UPDATE, DELETE, or TRUNCATE privileges on payments, ledger_entries, or audit_events.
+func (s *PostgresStore) EnsureAppRole(ctx context.Context, roleName, rolePassword string) error {
+	if !validPGIdentifier.MatchString(roleName) {
+		return fmt.Errorf("invalid postgres role identifier: %q", roleName)
+	}
+	if len(rolePassword) < 12 {
+		return errors.New("app database role password must be at least 12 characters")
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin role setup tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('aegispay:role_setup', 0))`); err != nil {
+		return fmt.Errorf("acquire role setup lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('aegispay.app_role', $1, true), set_config('aegispay.app_pw', $2, true)`, roleName, rolePassword); err != nil {
+		return fmt.Errorf("set role parameters: %w", err)
+	}
+
+	const roleSQL = `
+DO $$
+DECLARE
+    r TEXT := current_setting('aegispay.app_role');
+    pw TEXT := current_setting('aegispay.app_pw');
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+        EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', r, pw);
+    ELSE
+        EXECUTE format('ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', r, pw);
+    END IF;
+
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', r);
+    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', r);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE accounts TO %I', r);
+    EXECUTE format('GRANT SELECT, INSERT ON TABLE payments, ledger_entries, audit_events TO %I', r);
+END
+$$;`
+
+	if _, err := tx.Exec(ctx, roleSQL); err != nil {
+		return fmt.Errorf("configure least-privilege app role: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit role setup tx: %w", err)
 	}
 	return nil
 }
@@ -64,6 +138,9 @@ func (s *PostgresStore) SeedMerchant(ctx context.Context, merchantID string, ini
 	currency = strings.ToUpper(strings.TrimSpace(currency))
 	if merchantID == "" {
 		return uuid.Nil, uuid.Nil, ErrNotFound
+	}
+	if IsReservedMerchant(merchantID) {
+		return uuid.Nil, uuid.Nil, ErrReservedMerchant
 	}
 	if len(currency) != 3 {
 		return uuid.Nil, uuid.Nil, ErrInvalidCurrency
@@ -112,12 +189,12 @@ func (s *PostgresStore) SeedMerchant(ctx context.Context, merchantID string, ini
 		return existingOp, existingSet, nil
 	}
 
-	treasuryID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("aegispay-treasury-"+currency))
+	treasuryID := TreasuryAccountID(currency)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO accounts (id, merchant_id, account_type, currency, balance_cents)
-		VALUES ($1, 'SYSTEM', $2, $3, 0)
+		VALUES ($1, $2, $3, $4, 0)
 		ON CONFLICT (id) DO NOTHING`,
-		treasuryID, AccountTypeSystemTreasury, currency,
+		treasuryID, ReservedMerchantID, AccountTypeSystemTreasury, currency,
 	); err != nil {
 		return uuid.Nil, uuid.Nil, fmt.Errorf("ensure treasury account: %w", err)
 	}
@@ -173,10 +250,15 @@ func (s *PostgresStore) SeedMerchant(ctx context.Context, merchantID string, ini
 }
 
 func (s *PostgresStore) ListAccounts(ctx context.Context, merchantID string) ([]Account, error) {
+	if IsReservedMerchant(merchantID) {
+		return []Account{}, nil
+	}
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, merchant_id, account_type, TRIM(currency), balance_cents, created_at
 		FROM accounts
 		WHERE merchant_id = $1
+		  AND account_type <> 'SYSTEM_TREASURY'
 		ORDER BY id ASC`,
 		merchantID,
 	)
@@ -197,9 +279,12 @@ func (s *PostgresStore) ListAccounts(ctx context.Context, merchantID string) ([]
 }
 
 func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempotencyKey string, req CreatePaymentRequest) (*PaymentResult, error) {
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if idempotencyKey == "" || len(idempotencyKey) > 128 {
-		return nil, ErrMissingIdempotencyKey
+	if IsReservedMerchant(merchantID) {
+		return nil, ErrNotFound
+	}
+	cleanKey, err := ValidateIdempotencyKey(idempotencyKey)
+	if err != nil {
+		return nil, err
 	}
 	if err := req.Validate(); err != nil {
 		return nil, err
@@ -213,7 +298,7 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Serialize concurrent retries sharing the same (merchant, idempotency_key).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, merchantID+":"+idempotencyKey); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, merchantID+":"+cleanKey); err != nil {
 		return nil, fmt.Errorf("acquire idempotency lock: %w", err)
 	}
 
@@ -223,7 +308,7 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 		       destination_account_id, amount_cents, TRIM(currency), status, reference, created_at
 		FROM payments
 		WHERE merchant_id = $1 AND idempotency_key = $2`,
-		merchantID, idempotencyKey,
+		merchantID, cleanKey,
 	).Scan(
 		&existing.ID,
 		&existing.MerchantID,
@@ -247,14 +332,16 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 		return nil, fmt.Errorf("lookup idempotent payment: %w", err)
 	}
 
-	// Lock source and destination rows in deterministic order to prevent deadlocks.
+	// Lock only accounts owned by merchantID (excluding SYSTEM_TREASURY) in deterministic UUID order.
 	rows, err := tx.Query(ctx, `
 		SELECT id, merchant_id, account_type, TRIM(currency), balance_cents, created_at
 		FROM accounts
 		WHERE id IN ($1, $2)
+		  AND merchant_id = $3
+		  AND account_type <> 'SYSTEM_TREASURY'
 		ORDER BY id ASC
 		FOR UPDATE`,
-		req.SourceAccountID, req.DestinationAccountID,
+		req.SourceAccountID, req.DestinationAccountID, merchantID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("lock accounts: %w", err)
@@ -278,10 +365,6 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 	if !okSrc || !okDst {
 		return nil, ErrNotFound
 	}
-	// Anti-BOLA (OWASP API1:2023): merchant can only debit its own accounts.
-	if src.MerchantID != merchantID {
-		return nil, ErrNotFound
-	}
 	if src.Currency != req.Currency || dst.Currency != req.Currency {
 		return nil, ErrCurrencyMismatch
 	}
@@ -301,17 +384,17 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING created_at`,
-		paymentID, merchantID, idempotencyKey, reqHash,
+		paymentID, merchantID, cleanKey, reqHash,
 		src.ID, dst.ID, req.AmountCents, req.Currency, PaymentStatusPosted, req.Reference,
 	).Scan(&createdAt)
 	if err != nil {
 		return nil, fmt.Errorf("insert payment: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents - $1 WHERE id = $2`, req.AmountCents, src.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents - $1 WHERE id = $2 AND merchant_id = $3`, req.AmountCents, src.ID, merchantID); err != nil {
 		return nil, fmt.Errorf("debit source account: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents + $1 WHERE id = $2`, req.AmountCents, dst.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents + $1 WHERE id = $2 AND merchant_id = $3`, req.AmountCents, dst.ID, merchantID); err != nil {
 		return nil, fmt.Errorf("credit destination account: %w", err)
 	}
 
@@ -336,7 +419,7 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO audit_events (id, merchant_id, actor, action, resource_type, resource_id, idempotency_key, metadata)
 		VALUES ($1, $2, $3, 'payment.posted', 'payment', $4, $5, $6)`,
-		uuid.New(), merchantID, "merchant:"+merchantID, paymentID.String(), idempotencyKey, meta,
+		uuid.New(), merchantID, "merchant:"+merchantID, paymentID.String(), cleanKey, meta,
 	); err != nil {
 		return nil, fmt.Errorf("insert audit event: %w", err)
 	}
@@ -349,7 +432,7 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 		Payment: Payment{
 			ID:                   paymentID,
 			MerchantID:           merchantID,
-			IdempotencyKey:       idempotencyKey,
+			IdempotencyKey:       cleanKey,
 			RequestHash:          reqHash,
 			SourceAccountID:      src.ID,
 			DestinationAccountID: dst.ID,
@@ -364,6 +447,10 @@ func (s *PostgresStore) CreatePayment(ctx context.Context, merchantID, idempoten
 }
 
 func (s *PostgresStore) GetPayment(ctx context.Context, merchantID string, paymentID uuid.UUID) (*Payment, error) {
+	if IsReservedMerchant(merchantID) {
+		return nil, ErrNotFound
+	}
+
 	var p Payment
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, merchant_id, idempotency_key, request_hash, source_account_id,
@@ -393,13 +480,16 @@ func (s *PostgresStore) GetPayment(ctx context.Context, merchantID string, payme
 	return &p, nil
 }
 
-func (s *PostgresStore) ListAuditEvents(ctx context.Context, merchantID string) ([]AuditEvent, error) {
+func (s *PostgresStore) ListAuditEvents(ctx context.Context, merchantID string, limit, offset int) ([]AuditEvent, error) {
+	limit, offset = NormalizePagination(limit, offset)
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, merchant_id, actor, action, resource_type, resource_id, idempotency_key, metadata, created_at
 		FROM audit_events
 		WHERE merchant_id = $1
-		ORDER BY created_at ASC`,
-		merchantID,
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2 OFFSET $3`,
+		merchantID, limit, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -424,17 +514,68 @@ func (s *PostgresStore) ListAuditEvents(ctx context.Context, merchantID string) 
 			return nil, err
 		}
 		if len(rawMeta) > 0 {
-			_ = json.Unmarshal(rawMeta, &ev.Metadata)
+			if !json.Valid(rawMeta) {
+				return nil, fmt.Errorf("invalid audit event metadata JSON for event %s", ev.ID)
+			}
+			ev.Metadata = cloneRawJSON(json.RawMessage(rawMeta))
+		} else {
+			ev.Metadata = json.RawMessage(`{}`)
 		}
 		events = append(events, ev)
 	}
 	return events, rows.Err()
 }
 
-func (s *PostgresStore) VerifyDoubleEntryInvariant(ctx context.Context) (int64, error) {
-	var sum int64
-	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(signed_amount_cents), 0) FROM ledger_entries`).Scan(&sum); err != nil {
-		return 0, err
+func (s *PostgresStore) ReconcileLedger(ctx context.Context) (*ReconciliationReport, error) {
+	report := &ReconciliationReport{}
+
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM (
+			SELECT transaction_id, currency
+			FROM ledger_entries
+			GROUP BY transaction_id, currency
+			HAVING COUNT(*) <> 2
+			    OR COUNT(*) FILTER (WHERE direction = 'DEBIT') <> 1
+			    OR COUNT(*) FILTER (WHERE direction = 'CREDIT') <> 1
+			    OR SUM(signed_amount_cents) <> 0
+		) AS unbalanced`).Scan(&report.UnbalancedTransactions); err != nil {
+		return nil, fmt.Errorf("reconcile transactions: %w", err)
 	}
-	return sum, nil
+
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM payments p
+		WHERE NOT EXISTS (
+			SELECT 1 FROM ledger_entries d
+			WHERE d.transaction_id = p.id
+			  AND d.account_id = p.source_account_id
+			  AND d.direction = 'DEBIT'
+			  AND d.amount_cents = p.amount_cents
+			  AND d.currency = p.currency
+		) OR NOT EXISTS (
+			SELECT 1 FROM ledger_entries c
+			WHERE c.transaction_id = p.id
+			  AND c.account_id = p.destination_account_id
+			  AND c.direction = 'CREDIT'
+			  AND c.amount_cents = p.amount_cents
+			  AND c.currency = p.currency
+		) OR (
+			SELECT COUNT(*) FROM ledger_entries l WHERE l.transaction_id = p.id
+		) <> 2`).Scan(&report.OrphanOrMismatchedPayments); err != nil {
+		return nil, fmt.Errorf("reconcile payments: %w", err)
+	}
+
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM accounts a
+		LEFT JOIN (
+			SELECT account_id, SUM(signed_amount_cents) AS computed_balance
+			FROM ledger_entries
+			GROUP BY account_id
+		) le ON le.account_id = a.id
+		WHERE a.balance_cents <> COALESCE(le.computed_balance, 0)`).Scan(&report.AccountBalanceMismatches); err != nil {
+		return nil, fmt.Errorf("reconcile account balances: %w", err)
+	}
+
+	return report, nil
 }

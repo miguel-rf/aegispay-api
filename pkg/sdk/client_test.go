@@ -2,16 +2,32 @@ package sdk_test
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/miguel-rf/aegispay-api/internal/auth"
 	"github.com/miguel-rf/aegispay-api/internal/httpapi"
 	"github.com/miguel-rf/aegispay-api/internal/ledger"
 	"github.com/miguel-rf/aegispay-api/pkg/sdk"
-	"github.com/google/uuid"
 )
+
+func TestSDKEnforcesHTTPSOutsideLoopback(t *testing.T) {
+	if _, err := sdk.NewClient("http://api.aegispay.example", "tok", nil); !errors.Is(err, sdk.ErrInsecureTransport) {
+		t.Fatalf("expected ErrInsecureTransport for remote http:// URL, got %v", err)
+	}
+	if _, err := sdk.NewClient("https://api.aegispay.example", "tok", nil); err != nil {
+		t.Fatalf("expected https:// URL to be accepted, got %v", err)
+	}
+	for _, localURL := range []string{"http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"} {
+		if _, err := sdk.NewClient(localURL, "tok", nil); err != nil {
+			t.Fatalf("expected loopback URL %s to be accepted, got %v", localURL, err)
+		}
+	}
+}
 
 func TestSDKPaymentLifecycle(t *testing.T) {
 	store := ledger.NewMemoryStore()
@@ -41,6 +57,9 @@ func TestSDKPaymentLifecycle(t *testing.T) {
 
 	if err := client.Health(ctx); err != nil {
 		t.Fatalf("health check failed: %v", err)
+	}
+	if err := client.Ready(ctx); err != nil {
+		t.Fatalf("ready check failed: %v", err)
 	}
 
 	accounts, err := client.ListAccounts(ctx)

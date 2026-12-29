@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sort"
 	"strings"
@@ -12,14 +13,14 @@ import (
 )
 
 // MemoryStore is a thread-safe, in-memory reference implementation of Store
-// with identical ACID, idempotency, double-entry, and anti-BOLA semantics to PostgresStore.
+// enforcing identical ACID, idempotency, tenant-ownership, and reconciliation semantics to PostgresStore.
 type MemoryStore struct {
-	mu           sync.Mutex
-	accounts     map[uuid.UUID]Account
-	payments     map[uuid.UUID]Payment
-	idempotency  map[string]uuid.UUID // key: merchantID + "\x00" + idempotencyKey
-	entries      []LedgerEntry
-	auditEvents  []AuditEvent
+	mu          sync.Mutex
+	accounts    map[uuid.UUID]Account
+	payments    map[uuid.UUID]Payment
+	idempotency map[string]uuid.UUID // key: merchantID + "\x00" + idempotencyKey
+	entries     []LedgerEntry
+	auditEvents []AuditEvent
 }
 
 // NewMemoryStore creates an empty initialized in-memory ledger store.
@@ -40,6 +41,9 @@ func (m *MemoryStore) SeedMerchant(_ context.Context, merchantID string, initial
 	currency = strings.ToUpper(strings.TrimSpace(currency))
 	if merchantID == "" {
 		return uuid.Nil, uuid.Nil, ErrNotFound
+	}
+	if IsReservedMerchant(merchantID) {
+		return uuid.Nil, uuid.Nil, ErrReservedMerchant
 	}
 	if len(currency) != 3 {
 		return uuid.Nil, uuid.Nil, ErrInvalidCurrency
@@ -67,11 +71,11 @@ func (m *MemoryStore) SeedMerchant(_ context.Context, merchantID string, initial
 	}
 
 	now := time.Now().UTC()
-	treasuryID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("aegispay-treasury-"+currency))
+	treasuryID := TreasuryAccountID(currency)
 	if _, ok := m.accounts[treasuryID]; !ok {
 		m.accounts[treasuryID] = Account{
 			ID:           treasuryID,
-			MerchantID:   "SYSTEM",
+			MerchantID:   ReservedMerchantID,
 			AccountType:  AccountTypeSystemTreasury,
 			Currency:     currency,
 			BalanceCents: 0,
@@ -132,6 +136,14 @@ func (m *MemoryStore) SeedMerchant(_ context.Context, merchantID string, initial
 		)
 	}
 
+	metaBytes, err := json.Marshal(map[string]any{
+		"initial_balance_cents": initialBalanceCents,
+		"currency":              currency,
+	})
+	if err != nil {
+		return uuid.Nil, uuid.Nil, err
+	}
+
 	m.auditEvents = append(m.auditEvents, AuditEvent{
 		ID:           uuid.New(),
 		MerchantID:   merchantID,
@@ -139,23 +151,24 @@ func (m *MemoryStore) SeedMerchant(_ context.Context, merchantID string, initial
 		Action:       "merchant.seeded",
 		ResourceType: "account",
 		ResourceID:   opID.String(),
-		Metadata: map[string]any{
-			"initial_balance_cents": initialBalanceCents,
-			"currency":              currency,
-		},
-		CreatedAt: now,
+		Metadata:     json.RawMessage(metaBytes),
+		CreatedAt:    now,
 	})
 
 	return opID, setID, nil
 }
 
 func (m *MemoryStore) ListAccounts(_ context.Context, merchantID string) ([]Account, error) {
+	if IsReservedMerchant(merchantID) {
+		return []Account{}, nil
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	out := make([]Account, 0)
 	for _, acc := range m.accounts {
-		if acc.MerchantID == merchantID {
+		if acc.MerchantID == merchantID && acc.AccountType != AccountTypeSystemTreasury {
 			out = append(out, acc)
 		}
 	}
@@ -166,16 +179,19 @@ func (m *MemoryStore) ListAccounts(_ context.Context, merchantID string) ([]Acco
 }
 
 func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKey string, req CreatePaymentRequest) (*PaymentResult, error) {
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if idempotencyKey == "" || len(idempotencyKey) > 128 {
-		return nil, ErrMissingIdempotencyKey
+	if IsReservedMerchant(merchantID) {
+		return nil, ErrNotFound
+	}
+	cleanKey, err := ValidateIdempotencyKey(idempotencyKey)
+	if err != nil {
+		return nil, err
 	}
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
 	reqHash := req.CanonicalHash()
-	idemComposite := merchantID + "\x00" + idempotencyKey
+	idemComposite := merchantID + "\x00" + cleanKey
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -193,11 +209,10 @@ func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKe
 
 	src, okSrc := m.accounts[req.SourceAccountID]
 	dst, okDst := m.accounts[req.DestinationAccountID]
-	if !okSrc || !okDst {
-		return nil, ErrNotFound
-	}
-	// Anti-BOLA (OWASP API1:2023): merchant can only debit accounts it owns.
-	if src.MerchantID != merchantID {
+	// Both source and destination must exist, belong to merchantID, and never be SYSTEM_TREASURY.
+	if !okSrc || !okDst ||
+		src.MerchantID != merchantID || dst.MerchantID != merchantID ||
+		src.AccountType == AccountTypeSystemTreasury || dst.AccountType == AccountTypeSystemTreasury {
 		return nil, ErrNotFound
 	}
 	if src.Currency != req.Currency || dst.Currency != req.Currency {
@@ -221,7 +236,7 @@ func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKe
 	payment := Payment{
 		ID:                   paymentID,
 		MerchantID:           merchantID,
-		IdempotencyKey:       idempotencyKey,
+		IdempotencyKey:       cleanKey,
 		RequestHash:          reqHash,
 		SourceAccountID:      src.ID,
 		DestinationAccountID: dst.ID,
@@ -257,6 +272,16 @@ func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKe
 		},
 	)
 
+	metaBytes, err := json.Marshal(map[string]any{
+		"source_account_id":      src.ID.String(),
+		"destination_account_id": dst.ID.String(),
+		"amount_cents":           req.AmountCents,
+		"currency":               req.Currency,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	m.auditEvents = append(m.auditEvents, AuditEvent{
 		ID:             uuid.New(),
 		MerchantID:     merchantID,
@@ -264,14 +289,9 @@ func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKe
 		Action:         "payment.posted",
 		ResourceType:   "payment",
 		ResourceID:     paymentID.String(),
-		IdempotencyKey: idempotencyKey,
-		Metadata: map[string]any{
-			"source_account_id":      src.ID.String(),
-			"destination_account_id": dst.ID.String(),
-			"amount_cents":           req.AmountCents,
-			"currency":               req.Currency,
-		},
-		CreatedAt: now,
+		IdempotencyKey: cleanKey,
+		Metadata:       json.RawMessage(metaBytes),
+		CreatedAt:      now,
 	})
 
 	return &PaymentResult{
@@ -281,6 +301,9 @@ func (m *MemoryStore) CreatePayment(_ context.Context, merchantID, idempotencyKe
 }
 
 func (m *MemoryStore) GetPayment(_ context.Context, merchantID string, paymentID uuid.UUID) (*Payment, error) {
+	if IsReservedMerchant(merchantID) {
+		return nil, ErrNotFound
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -291,26 +314,112 @@ func (m *MemoryStore) GetPayment(_ context.Context, merchantID string, paymentID
 	return &p, nil
 }
 
-func (m *MemoryStore) ListAuditEvents(_ context.Context, merchantID string) ([]AuditEvent, error) {
+func (m *MemoryStore) ListAuditEvents(_ context.Context, merchantID string, limit, offset int) ([]AuditEvent, error) {
+	limit, offset = NormalizePagination(limit, offset)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	out := make([]AuditEvent, 0)
+	matched := make([]AuditEvent, 0)
 	for _, ev := range m.auditEvents {
 		if ev.MerchantID == merchantID {
-			out = append(out, ev)
+			evCopy := ev
+			evCopy.Metadata = cloneRawJSON(ev.Metadata)
+			matched = append(matched, evCopy)
 		}
 	}
-	return out, nil
+
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+			return matched[i].CreatedAt.After(matched[j].CreatedAt)
+		}
+		return matched[i].ID.String() > matched[j].ID.String()
+	})
+
+	if offset >= len(matched) {
+		return []AuditEvent{}, nil
+	}
+	end := offset + limit
+	if end > len(matched) {
+		end = len(matched)
+	}
+	return matched[offset:end], nil
 }
 
-func (m *MemoryStore) VerifyDoubleEntryInvariant(_ context.Context) (int64, error) {
+func (m *MemoryStore) ReconcileLedger(_ context.Context) (*ReconciliationReport, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var sum int64
-	for _, e := range m.entries {
-		sum += e.SignedAmountCents
+	report := &ReconciliationReport{}
+
+	type txKey struct {
+		txID     uuid.UUID
+		currency string
 	}
-	return sum, nil
+	type txAgg struct {
+		count   int
+		debits  int
+		credits int
+		sum     int64
+	}
+
+	txGroups := make(map[txKey]*txAgg)
+	entriesByTx := make(map[uuid.UUID][]LedgerEntry)
+	computedBalances := make(map[uuid.UUID]int64)
+
+	for _, e := range m.entries {
+		k := txKey{txID: e.TransactionID, currency: e.Currency}
+		agg, ok := txGroups[k]
+		if !ok {
+			agg = &txAgg{}
+			txGroups[k] = agg
+		}
+		agg.count++
+		if e.Direction == DirectionDebit {
+			agg.debits++
+		}
+		if e.Direction == DirectionCredit {
+			agg.credits++
+		}
+		agg.sum += e.SignedAmountCents
+
+		entriesByTx[e.TransactionID] = append(entriesByTx[e.TransactionID], e)
+		computedBalances[e.AccountID] += e.SignedAmountCents
+	}
+
+	for _, agg := range txGroups {
+		if agg.count != 2 || agg.debits != 1 || agg.credits != 1 || agg.sum != 0 {
+			report.UnbalancedTransactions++
+		}
+	}
+
+	for _, p := range m.payments {
+		legs := entriesByTx[p.ID]
+		if len(legs) != 2 {
+			report.OrphanOrMismatchedPayments++
+			continue
+		}
+		var hasDebit, hasCredit bool
+		for _, leg := range legs {
+			if leg.Direction == DirectionDebit && leg.AccountID == p.SourceAccountID &&
+				leg.AmountCents == p.AmountCents && leg.Currency == p.Currency {
+				hasDebit = true
+			}
+			if leg.Direction == DirectionCredit && leg.AccountID == p.DestinationAccountID &&
+				leg.AmountCents == p.AmountCents && leg.Currency == p.Currency {
+				hasCredit = true
+			}
+		}
+		if !hasDebit || !hasCredit {
+			report.OrphanOrMismatchedPayments++
+		}
+	}
+
+	for id, acc := range m.accounts {
+		if acc.BalanceCents != computedBalances[id] {
+			report.AccountBalanceMismatches++
+		}
+	}
+
+	return report, nil
 }

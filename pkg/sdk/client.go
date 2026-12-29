@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+var ErrInsecureTransport = errors.New("insecure http:// URLs are only allowed for localhost/loopback; use https://")
 
 // APIError represents a structured error response returned by AegisPay.
 type APIError struct {
@@ -71,12 +75,28 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient creates an authenticated SDK client with safe default HTTP timeouts.
+// NewClient creates an authenticated SDK client enforcing HTTPS for all non-loopback targets.
 func NewClient(baseURL, bearerToken string, httpClient *http.Client) (*Client, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
 		return nil, errors.New("baseURL is required")
 	}
+
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Host == "" {
+		return nil, errors.New("baseURL must be a valid absolute URL")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		// Always permitted.
+	case "http":
+		if !isLoopbackHost(parsed.Hostname()) {
+			return nil, ErrInsecureTransport
+		}
+	default:
+		return nil, fmt.Errorf("unsupported URL scheme %q: use https", parsed.Scheme)
+	}
+
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
@@ -87,9 +107,34 @@ func NewClient(baseURL, bearerToken string, httpClient *http.Client) (*Client, e
 	}, nil
 }
 
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Health calls GET /healthz.
 func (c *Client) Health(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return decodeAPIError(resp)
+	}
+	return nil
+}
+
+// Ready calls GET /readyz.
+func (c *Client) Ready(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/readyz", nil)
 	if err != nil {
 		return err
 	}

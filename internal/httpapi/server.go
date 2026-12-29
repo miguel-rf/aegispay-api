@@ -1,25 +1,32 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/miguel-rf/aegispay-api/internal/auth"
 	"github.com/miguel-rf/aegispay-api/internal/ledger"
-	"github.com/google/uuid"
 )
 
 const (
-	MaxRequestBodyBytes     = 1 << 20 // 1 MiB
-	HeaderIdempotencyKey    = "Idempotency-Key"
-	HeaderIdempotentReplay  = "Idempotent-Replayed"
+	MaxRequestBodyBytes    = 1 << 20 // 1 MiB
+	HeaderIdempotencyKey   = "Idempotency-Key"
+	HeaderIdempotentReplay = "Idempotent-Replayed"
+
+	readyzTimeout    = 3 * time.Second
+	readQueryTimeout = 5 * time.Second
+	paymentTimeout   = 8 * time.Second
 )
 
-// Server wires HTTP handlers, security headers, and JWT authentication over a ledger.Store.
+// Server wires HTTP handlers, security headers, security logging, and JWT authentication over a ledger.Store.
 type Server struct {
 	store  ledger.Store
 	auth   *auth.Authenticator
@@ -72,11 +79,23 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawToken, err := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 		if err != nil {
+			s.logger.Warn("security.auth_failed",
+				"reason", "missing_bearer_header",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"remote_addr", r.RemoteAddr,
+			)
 			writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token required")
 			return
 		}
 		claims, err := s.auth.VerifyToken(rawToken)
 		if err != nil {
+			s.logger.Warn("security.auth_failed",
+				"reason", "invalid_or_expired_token",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"remote_addr", r.RemoteAddr,
+			)
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 			return
 		}
@@ -90,7 +109,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.Ping(r.Context()); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), readyzTimeout)
+	defer cancel()
+
+	if err := s.store.Ping(ctx); err != nil {
 		s.logger.Error("readiness check failed", "error", err)
 		writeError(w, http.StatusServiceUnavailable, "not_ready", "database unavailable")
 		return
@@ -104,7 +126,11 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "missing merchant identity")
 		return
 	}
-	accounts, err := s.store.ListAccounts(r.Context(), merchantID)
+
+	ctx, cancel := context.WithTimeout(r.Context(), readQueryTimeout)
+	defer cancel()
+
+	accounts, err := s.store.ListAccounts(ctx, merchantID)
 	if err != nil {
 		s.logger.Error("list accounts failed", "merchant_id", merchantID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "unable to retrieve accounts")
@@ -120,34 +146,41 @@ func (s *Server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idempotencyKey := strings.TrimSpace(r.Header.Get(HeaderIdempotencyKey))
-	if idempotencyKey == "" {
-		writeError(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key header is required")
+	idempotencyKey, err := ledger.ValidateIdempotencyKey(r.Header.Get(HeaderIdempotencyKey))
+	if err != nil {
+		s.handleDomainError(w, r, merchantID, err)
 		return
 	}
 
+	if r.ContentLength > MaxRequestBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
 	var req ledger.CreatePaymentRequest
 	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_json", "malformed or unexpected JSON fields")
-		return
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
 		return
 	}
 
-	res, err := s.store.CreatePayment(r.Context(), merchantID, idempotencyKey, req)
+	ctx, cancel := context.WithTimeout(r.Context(), paymentTimeout)
+	defer cancel()
+
+	res, err := s.store.CreatePayment(ctx, merchantID, idempotencyKey, req)
 	if err != nil {
-		s.handleDomainError(w, merchantID, err)
+		s.handleDomainError(w, r, merchantID, err)
 		return
 	}
 
@@ -157,7 +190,7 @@ func (s *Server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logger.Info("payment posted",
+	s.logger.Info("payment.posted",
 		"merchant_id", merchantID,
 		"payment_id", res.Payment.ID.String(),
 		"amount_cents", res.Payment.AmountCents,
@@ -179,9 +212,12 @@ func (s *Server) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payment, err := s.store.GetPayment(r.Context(), merchantID, paymentID)
+	ctx, cancel := context.WithTimeout(r.Context(), readQueryTimeout)
+	defer cancel()
+
+	payment, err := s.store.GetPayment(ctx, merchantID, paymentID)
 	if err != nil {
-		s.handleDomainError(w, merchantID, err)
+		s.handleDomainError(w, r, merchantID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, payment)
@@ -194,34 +230,87 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events, err := s.store.ListAuditEvents(r.Context(), merchantID)
+	limit := ledger.DefaultAuditLimit
+	offset := 0
+	q := r.URL.Query()
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_pagination", "limit must be a positive integer")
+			return
+		}
+		limit = v
+	}
+	if rawOffset := q.Get("offset"); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_pagination", "offset must be a non-negative integer")
+			return
+		}
+		offset = v
+	}
+	limit, offset = ledger.NormalizePagination(limit, offset)
+
+	ctx, cancel := context.WithTimeout(r.Context(), readQueryTimeout)
+	defer cancel()
+
+	events, err := s.store.ListAuditEvents(ctx, merchantID, limit, offset)
 	if err != nil {
 		s.logger.Error("list audit events failed", "merchant_id", merchantID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "unable to retrieve audit events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"audit_events": events})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"audit_events": events,
+		"limit":        limit,
+		"offset":       offset,
+	})
 }
 
-func (s *Server) handleDomainError(w http.ResponseWriter, merchantID string, err error) {
+func (s *Server) handleDomainError(w http.ResponseWriter, r *http.Request, merchantID string, err error) {
 	switch {
 	case errors.Is(err, ledger.ErrMissingIdempotencyKey):
 		writeError(w, http.StatusBadRequest, "missing_idempotency_key", err.Error())
+	case errors.Is(err, ledger.ErrIdempotencyKeyTooLong):
+		writeError(w, http.StatusBadRequest, "idempotency_key_too_long", err.Error())
+	case errors.Is(err, ledger.ErrInvalidReference):
+		writeError(w, http.StatusBadRequest, "invalid_reference", err.Error())
 	case errors.Is(err, ledger.ErrInvalidAmount),
 		errors.Is(err, ledger.ErrInvalidCurrency),
 		errors.Is(err, ledger.ErrCurrencyMismatch),
 		errors.Is(err, ledger.ErrSameAccount):
 		writeError(w, http.StatusBadRequest, "invalid_payment_request", err.Error())
 	case errors.Is(err, ledger.ErrIdempotencyConflict):
+		s.logger.Warn("security.idempotency_conflict",
+			"merchant_id", merchantID,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"remote_addr", r.RemoteAddr,
+		)
 		writeError(w, http.StatusConflict, "idempotency_conflict", err.Error())
 	case errors.Is(err, ledger.ErrInsufficientFunds):
 		writeError(w, http.StatusUnprocessableEntity, "insufficient_funds", err.Error())
 	case errors.Is(err, ledger.ErrNotFound):
+		s.logger.Warn("security.access_not_found_or_denied",
+			"merchant_id", merchantID,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"remote_addr", r.RemoteAddr,
+		)
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	default:
 		s.logger.Error("unexpected ledger error", "merchant_id", merchantID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_json", "malformed or unexpected JSON fields")
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

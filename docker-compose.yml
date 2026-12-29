@@ -2,35 +2,54 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: aegispay
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run 'make init-env' to generate local .env secrets}
+      POSTGRES_USER: aegispay_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Run 'make init-env' to generate local .env secrets}
       POSTGRES_DB: aegispay
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U aegispay -d aegispay"]
+      test: ["CMD-SHELL", "pg_isready -U aegispay_admin -d aegispay"]
       interval: 5s
       timeout: 3s
       retries: 10
     volumes:
       - pgdata:/var/lib/postgresql/data
 
-  api:
+  # One-shot migration and least-privilege role bootstrap (runs as aegispay_admin, then exits).
+  migrate:
     build:
       context: .
       dockerfile: Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
+    command: ["--migrate-only"]
+    environment:
+      # Local loopback Compose exception: sslmode=disable is documented in STRIDE.md as lab-only.
+      AEGISPAY_DATABASE_URL: "postgres://aegispay_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
+      AEGISPAY_APP_DB_USER: "aegispay_app"
+      AEGISPAY_APP_DB_PASSWORD: ${POSTGRES_APP_PASSWORD:?Run 'make init-env' to generate local .env secrets}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Runtime API connects ONLY as least-privilege aegispay_app (no SUPERUSER, no UPDATE/DELETE on audit/payments/ledger).
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       AEGISPAY_LISTEN_ADDR: ":8080"
-      AEGISPAY_DATABASE_URL: "postgres://aegispay:${POSTGRES_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
+      AEGISPAY_DATABASE_URL: "postgres://aegispay_app:${POSTGRES_APP_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
       AEGISPAY_JWT_SECRET: ${AEGISPAY_JWT_SECRET:?Run 'make init-env' to generate local .env secrets}
-      AEGISPAY_AUTO_MIGRATE: "true"
       AEGISPAY_SEED_DEMO: "true"
-      AEGISPAY_DEV_PRINT_DEMO_TOKEN: ${AEGISPAY_DEV_PRINT_DEMO_TOKEN:-false}
     read_only: true
     security_opt:
       - no-new-privileges:true

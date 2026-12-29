@@ -6,25 +6,26 @@ import (
 	"github.com/google/uuid"
 )
 
-// Store defines the transactional ledger and audit contract shared by the PostgreSQL and in-memory implementations.
+// Store defines the transactional ledger and audit contract shared by PostgresStore and MemoryStore.
 type Store interface {
-	// SeedMerchant ensures a merchant has an OPERATING and SETTLEMENT account funded via double-entry from SYSTEM_TREASURY.
+	// SeedMerchant ensures a non-SYSTEM merchant has OPERATING and SETTLEMENT accounts funded via double-entry from SYSTEM_TREASURY.
 	SeedMerchant(ctx context.Context, merchantID string, initialBalanceCents int64, currency string) (operatingID, settlementID uuid.UUID, err error)
 
 	// ListAccounts returns only the accounts owned by merchantID (enforcing tenant isolation / anti-BOLA).
 	ListAccounts(ctx context.Context, merchantID string) ([]Account, error)
 
-	// CreatePayment posts a double-entry payment atomically with per-merchant idempotency and source-account ownership validation.
+	// CreatePayment posts an idempotent double-entry transfer between two accounts both owned by merchantID.
+	// Any foreign, SYSTEM_TREASURY, or nonexistent account returns ErrNotFound uniformly.
 	CreatePayment(ctx context.Context, merchantID, idempotencyKey string, req CreatePaymentRequest) (*PaymentResult, error)
 
 	// GetPayment retrieves a payment only if it belongs to merchantID (enforcing OWASP API1 anti-BOLA).
 	GetPayment(ctx context.Context, merchantID string, paymentID uuid.UUID) (*Payment, error)
 
-	// ListAuditEvents returns append-only audit records belonging to merchantID.
-	ListAuditEvents(ctx context.Context, merchantID string) ([]AuditEvent, error)
+	// ListAuditEvents returns paginated audit records belonging to merchantID ordered newest-first.
+	ListAuditEvents(ctx context.Context, merchantID string, limit, offset int) ([]AuditEvent, error)
 
-	// VerifyDoubleEntryInvariant returns SUM(signed_amount_cents) across all ledger_entries (must always equal 0).
-	VerifyDoubleEntryInvariant(ctx context.Context) (int64, error)
+	// ReconcileLedger verifies per-(transaction_id, currency) balance, payment-to-entry matching, and account balances.
+	ReconcileLedger(ctx context.Context) (*ReconciliationReport, error)
 
 	// Ping verifies backing store availability for readiness probes.
 	Ping(ctx context.Context) error

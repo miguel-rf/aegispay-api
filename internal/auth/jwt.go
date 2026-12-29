@@ -11,15 +11,17 @@ import (
 )
 
 const (
-	DefaultIssuer   = "aegispay"
-	DefaultAudience = "aegispay-api"
-	MinSecretBytes  = 32
+	DefaultIssuer      = "aegispay"
+	DefaultAudience    = "aegispay-api"
+	ReservedMerchantID = "SYSTEM"
+	MinSecretBytes     = 32
 )
 
 var (
-	ErrWeakSecret     = errors.New("jwt signing secret must be at least 32 bytes")
-	ErrInvalidToken   = errors.New("invalid or expired authentication token")
-	ErrMissingAuthHdr = errors.New("missing bearer authorization header")
+	ErrWeakSecret       = errors.New("jwt signing secret must be at least 32 bytes")
+	ErrInvalidToken     = errors.New("invalid or expired authentication token")
+	ErrMissingAuthHdr   = errors.New("missing bearer authorization header")
+	ErrReservedMerchant = errors.New("merchant_id SYSTEM is reserved")
 )
 
 type contextKey string
@@ -32,7 +34,7 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-// Authenticator issues and validates HS256 JWTs with strict algorithm and claim checks.
+// Authenticator issues and validates HS256 JWTs with strict algorithm, claim, and reserved-identity checks.
 type Authenticator struct {
 	secret   []byte
 	issuer   string
@@ -60,11 +62,14 @@ func NewAuthenticator(secret []byte, issuer, audience string) (*Authenticator, e
 	}, nil
 }
 
-// IssueToken creates a signed HS256 token bound to a specific merchant ID.
+// IssueToken creates a signed HS256 token bound to a non-reserved merchant ID.
 func (a *Authenticator) IssueToken(merchantID string, ttl time.Duration) (string, error) {
 	merchantID = strings.TrimSpace(merchantID)
 	if merchantID == "" {
 		return "", errors.New("merchant_id is required")
+	}
+	if strings.EqualFold(merchantID, ReservedMerchantID) {
+		return "", ErrReservedMerchant
 	}
 	if ttl <= 0 {
 		return "", errors.New("token ttl must be positive")
@@ -88,7 +93,7 @@ func (a *Authenticator) IssueToken(merchantID string, ttl time.Duration) (string
 	return token.SignedString(a.secret)
 }
 
-// VerifyToken validates signature algorithm, issuer, audience, expiration, and merchant consistency.
+// VerifyToken validates signature algorithm (HS256 only), issuer, audience, expiration, and merchant consistency.
 func (a *Authenticator) VerifyToken(rawToken string) (*Claims, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
@@ -115,6 +120,9 @@ func (a *Authenticator) VerifyToken(rawToken string) (*Claims, error) {
 	}
 
 	if claims.MerchantID == "" || claims.Subject == "" || claims.MerchantID != claims.Subject {
+		return nil, ErrInvalidToken
+	}
+	if strings.EqualFold(claims.MerchantID, ReservedMerchantID) {
 		return nil, ErrInvalidToken
 	}
 	return claims, nil

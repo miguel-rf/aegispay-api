@@ -2,22 +2,44 @@
 set -uo pipefail
 
 if ! command -v betterleaks >/dev/null 2>&1; then
-  echo "ERROR: 'betterleaks' is not installed in PATH."
-  echo "Install it via: go install github.com/betterleaks/betterleaks/v2@latest"
-  exit 1
+  echo "ERROR: 'betterleaks' is not installed in PATH." >&2
+  echo "Install pinned v2 via: go install github.com/betterleaks/betterleaks/v2@v2.0.3" >&2
+  exit 2
 fi
 
-# Scan staged changes before they ever reach local commit history or remote push.
+# Capture exit codes of git diff and betterleaks independently (fail-closed on any scanner/config error).
 git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
   | betterleaks stdin --git-diff --redact --config .betterleaks.toml
+pipe_statuses=("${PIPESTATUS[@]}")
+diff_status="${pipe_statuses[0]}"
+scan_status="${pipe_statuses[1]}"
 
-status=$?
-if [ "$status" -ne 0 ]; then
-  echo ""
-  echo "=================================================================="
-  echo "BLOCKED: Betterleaks detected a potential secret in staged changes."
-  echo "Remove the credential before committing. If it was already pushed,"
-  echo "follow docs/runbooks/secret-leak-revocation.md immediately."
-  echo "=================================================================="
+if [ "$diff_status" -ne 0 ]; then
+  echo "ERROR: 'git diff --cached' failed with exit code ${diff_status}; commit blocked (fail-closed)." >&2
+  exit 2
+fi
+
+if [ "$scan_status" -eq 1 ]; then
+  echo "" >&2
+  echo "==================================================================" >&2
+  echo "BLOCKED: Betterleaks detected a potential secret in staged changes." >&2
+  echo "Remove the credential before committing. If it was already pushed," >&2
+  echo "follow docs/runbooks/secret-leak-revocation.md immediately." >&2
+  echo "==================================================================" >&2
   exit 1
+elif [ "$scan_status" -ne 0 ]; then
+  echo "" >&2
+  echo "==================================================================" >&2
+  echo "ERROR: Betterleaks exited with code ${scan_status} (config or runtime failure)." >&2
+  echo "Secret scan did NOT complete — commit blocked (fail-closed)." >&2
+  echo "Run: betterleaks config check --config .betterleaks.toml" >&2
+  echo "==================================================================" >&2
+  exit 2
+fi
+
+# Run go vet when Go source files are staged.
+if command -v go >/dev/null 2>&1; then
+  if git diff --cached --name-only --diff-filter=ACMR | grep -q '\.go$'; then
+    go vet ./...
+  fi
 fi

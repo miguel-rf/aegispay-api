@@ -1,0 +1,133 @@
+name: CI (Week 1-2 Baseline)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go-test-and-lint:
+    name: Go Format, Vet, Modules & Unit/Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go.mod and go.sum cleanliness
+        run: |
+          test -f go.sum
+          go mod verify
+          go mod tidy -diff
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and concurrency tests (-race)
+        run: go test -race -count=1 -v ./...
+
+  postgres-integration:
+    name: PostgreSQL 17 ACID, Least-Privilege Role & E2E Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: aegispay_admin
+          POSTGRES_PASSWORD: ci_admin_test_password_2026
+          POSTGRES_DB: aegispay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aegispay_admin -d aegispay"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Run PostgresStore contract, composite FKs, trigger & role denial tests
+        env:
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable"
+        run: go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract
+
+      - name: Run SDK -> HTTP -> PostgreSQL (as aegispay_app) end-to-end tests
+        env:
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable"
+        run: go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
+
+  security-and-container:
+    name: govulncheck, Betterleaks v2 & Distroless Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Run govulncheck (reachability analysis)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          govulncheck ./...
+
+      - name: Verify Betterleaks v2 config, clean repo, leak detection (exit 1) & config error (exit 2)
+        run: |
+          go install github.com/betterleaks/betterleaks/v2@v2.0.3
+          betterleaks --version
+          betterleaks config check --config .betterleaks.toml
+          betterleaks fs . --config .betterleaks.toml --redact
+          betterleaks git . --config .betterleaks.toml --redact
+
+          # Verify exit code 1 on a synthetic test marker using a temporary test rule (no real secrets).
+          tmp_cfg="$(mktemp)"
+          cat <<'EOF' > "$tmp_cfg"
+          [[rules]]
+          id = "synthetic-marker"
+          description = "Synthetic marker for hook self-test"
+          regex = '''AEGIS_SYNTHETIC_SECRET_[0-9]{8}'''
+          EOF
+          set +e
+          printf 'token = "AEGIS_SYNTHETIC_SECRET_12345678"\n' | betterleaks stdin --redact --config "$tmp_cfg"
+          code_leak=$?
+          printf 'bad_top_level = true\n' > "$tmp_cfg"
+          printf 'clean\n' | betterleaks stdin --config "$tmp_cfg"
+          code_err=$?
+          set -e
+          rm -f "$tmp_cfg"
+          echo "Betterleaks exit codes -> synthetic leak: ${code_leak} (expected 1), bad config: ${code_err} (expected 2)"
+          test "$code_leak" -eq 1
+          test "$code_err" -eq 2
+
+      - name: Build distroless container and verify non-root image size
+        run: |
+          docker build --build-arg VERSION=ci-test -t aegispay-api:ci .
+          docker image inspect aegispay-api:ci --format 'User={{.Config.User}} Size={{.Size}}'

@@ -1,13 +1,4 @@
-title = "AegisPay Betterleaks Configuration"
+title = "AegisPay Betterleaks v2 Configuration"
 
 [extend]
 useDefault = true
-
-[allowlist]
-description = "Allow synthetic test fixtures and example placeholder templates"
-paths = [
-  '''^\.env\.example$''',
-  '''^internal/auth/jwt_test\.go$''',
-  '''^internal/httpapi/server_test\.go$''',
-  '''^pkg/sdk/client_test\.go$''',
-]
