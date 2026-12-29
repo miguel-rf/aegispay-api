@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BETTERLEAKS_VERSION="v2.0.3"
-GOVULNCHECK_VERSION="v1.1.4"
+GOVULNCHECK_VERSION="v1.11.0"
 
 echo "==> [AegisPay Codespace] Verifying Go toolchain..."
 go version
