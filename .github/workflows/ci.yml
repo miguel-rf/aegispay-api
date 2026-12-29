@@ -5,10 +5,17 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  schedule:
+    # Weekly automated vulnerability and regression check (supports DORA RTS 2024/1774 Art. 10 cadence).
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   go-test-and-lint:
@@ -17,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -25,6 +34,7 @@ jobs:
 
       - name: Check formatting (gofmt)
         run: |
+          set -euo pipefail
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "Unformatted files:"
@@ -34,15 +44,20 @@ jobs:
 
       - name: Verify go.mod and go.sum cleanliness
         run: |
+          set -euo pipefail
           test -f go.sum
           go mod verify
           go mod tidy -diff
 
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          set -euo pipefail
+          go vet ./...
 
-      - name: Run unit and concurrency tests (-race)
-        run: go test -race -count=1 -v ./...
+      - name: Run unit, CLI, HTTP fairness & concurrency tests (-race)
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./...
 
   postgres-integration:
     name: PostgreSQL 17 ACID, Least-Privilege Role & E2E Tests
@@ -53,32 +68,38 @@ jobs:
         env:
           POSTGRES_USER: aegispay_admin
           POSTGRES_PASSWORD: ci_admin_test_password_2026 # betterleaks:allow
-          POSTGRES_DB: aegispay
+          POSTGRES_DB: aegispay_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U aegispay_admin -d aegispay"
+          --health-cmd="pg_isready -U aegispay_admin -d aegispay_test"
           --health-interval=5s
           --health-timeout=3s
           --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
 
-      - name: Run PostgresStore contract, composite FKs, trigger & role denial tests
+      - name: Run PostgresStore contract, migrations, RLS, column grants, trigger & reconciliation tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable" # betterleaks:allow
-        run: go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable" # betterleaks:allow
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract
 
-      - name: Run SDK -> HTTP -> PostgreSQL (as aegispay_app) end-to-end tests
+      - name: Run SDK -> HTTP -> PostgreSQL (as aegispay_test_app) end-to-end tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay?sslmode=disable" # betterleaks:allow
-        run: go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable" # betterleaks:allow
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
 
   security-and-container:
     name: govulncheck, Betterleaks v2 & Distroless Build
@@ -88,6 +109,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -96,39 +118,104 @@ jobs:
 
       - name: Run govulncheck (reachability analysis)
         run: |
+          set -euo pipefail
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
 
-      - name: Verify Betterleaks v2 config, clean repo, leak detection (exit 10) & config error (exit 1)
+      - name: Verify Betterleaks v2 config, workspace, commit range & pre-commit hook self-test
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
           betterleaks --version
           betterleaks config check --config .betterleaks.toml
-          betterleaks fs . --config .betterleaks.toml --redact
-          git diff HEAD~1 HEAD --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
-            | betterleaks stdin --git-diff --redact --exit-code 10 --config .betterleaks.toml
 
-          # Verify --exit-code 10 separates synthetic leak detection (10) from bad config error (1).
-          tmp_cfg="$(mktemp)"
-          cat <<'EOF' > "$tmp_cfg"
+          # 1) Full current working tree scan (fail-closed: 10=finding, 1=config/runtime error).
+          betterleaks fs . --config .betterleaks.toml --redact --exit-code 10
+
+          # 2) Full commit-range scan for PRs and pushes (covers all intermediate commits, not just HEAD~1..HEAD).
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+            SCAN_RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "${ZERO_SHA}" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            SCAN_RANGE="${PUSH_BEFORE_SHA}..${HEAD_SHA}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            SCAN_RANGE="HEAD~1..HEAD"
+          else
+            SCAN_RANGE=""
+          fi
+
+          if [ -n "${SCAN_RANGE}" ]; then
+            echo "Scanning commit range with Betterleaks git: ${SCAN_RANGE}"
+            betterleaks git . --revision="${SCAN_RANGE}" --config .betterleaks.toml --redact --exit-code 10
+          fi
+
+          # 3) Direct end-to-end self-test of scripts/git-hooks/pre-commit in an isolated temp repo.
+          tmp_repo="$(mktemp -d)"
+          trap 'rm -rf "${tmp_repo}"' EXIT
+          cp scripts/git-hooks/pre-commit "${tmp_repo}/pre-commit"
+          chmod +x "${tmp_repo}/pre-commit"
+          cp .betterleaks.toml "${tmp_repo}/.betterleaks.real.toml"
+
+          (
+            cd "${tmp_repo}"
+            git init -q
+            git config user.name "ci-selftest"
+            git config user.email "ci-selftest@example.invalid"
+            git commit --allow-empty -q -m "init"
+
+            cat <<'EOF' > .betterleaks.toml
           [[rules]]
           id = "synthetic-marker"
-          description = "Synthetic marker for hook self-test"
+          description = "Synthetic marker for pre-commit hook self-test"
           regex = '''AEGIS_SYNTHETIC_SECRET_[0-9]{8}'''
           EOF
-          set +e
-          printf 'token = "AEGIS_SYNTHETIC_SECRET_12345678"\n' | betterleaks stdin --redact --exit-code 10 --config "$tmp_cfg"
-          code_leak=$?
-          printf 'bad_top_level = true\n' > "$tmp_cfg"
-          printf 'clean\n' | betterleaks stdin --exit-code 10 --config "$tmp_cfg"
-          code_err=$?
-          set -e
-          rm -f "$tmp_cfg"
-          echo "Betterleaks exit codes -> synthetic leak: ${code_leak} (expected 10), bad config: ${code_err} (expected 1)"
-          test "$code_leak" -eq 10
-          test "$code_err" -eq 1
+            printf 'token = "AEGIS_SYNTHETIC_SECRET_12345678"\n' > staged.txt
+            git add staged.txt
 
-      - name: Build distroless container and verify non-root image size
+            set +e
+            ./pre-commit
+            hook_leak_code=$?
+
+            printf 'bad_top_level = true\n' > .betterleaks.toml
+            ./pre-commit
+            hook_err_code=$?
+
+            cp .betterleaks.real.toml .betterleaks.toml
+            printf 'clean_value = "ok"\n' > staged.txt
+            git add staged.txt
+            ./pre-commit
+            hook_clean_code=$?
+            set -e
+
+            echo "pre-commit hook self-test -> leak: ${hook_leak_code} (expected 1), bad config: ${hook_err_code} (expected 2), clean: ${hook_clean_code} (expected 0)"
+            test "${hook_leak_code}" -eq 1
+            test "${hook_err_code}" -eq 2
+            test "${hook_clean_code}" -eq 0
+          )
+
+      - name: Build distroless container and assert non-root, dev-flag absence & exact sizes
         run: |
+          set -euo pipefail
           docker build --build-arg VERSION=ci-test -t aegispay-api:ci .
-          docker image inspect aegispay-api:ci --format 'User={{.Config.User}} Size={{.Size}}'
+          img_user="$(docker image inspect aegispay-api:ci --format '{{.Config.User}}')"
+          img_unpacked_bytes="$(docker image inspect aegispay-api:ci --format '{{.Size}}')"
+          img_compressed_bytes="$(docker save aegispay-api:ci | gzip -c | wc -c | tr -d ' ')"
+
+          echo "Container User=${img_user}"
+          echo "UnpackedImageBytes=${img_unpacked_bytes}"
+          echo "CompressedTarGzBytes=${img_compressed_bytes}"
+
+          test "${img_user}" = "nonroot:nonroot"
+
+          # Verify production binary no longer exposes dev JWT minting flag (--issue-dev-token moved to cmd/devtoken).
+          set +e
+          docker run --rm aegispay-api:ci --issue-dev-token merchant-test >/dev/null 2>&1
+          devflag_rc=$?
+          set -e
+          echo "Production image --issue-dev-token exit code: ${devflag_rc} (expected non-zero)"
+          test "${devflag_rc}" -ne 0

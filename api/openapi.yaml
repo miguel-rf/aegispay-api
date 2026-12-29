@@ -6,8 +6,8 @@ info:
     Synthetic European B2B payments & double-entry ledger API built as part of the AegisPay DevSecOps ecosystem.
     In v1, both source and destination accounts must belong to the authenticated merchant_id (SYSTEM is reserved;
     any foreign, treasury, or nonexistent account returns 404). Uses integer minor units (cents), mandatory
-    Idempotency-Key protection, strict tenant isolation (anti-BOLA), and transactional audit trails.
-    Synthetic data only — no real cards or money.
+    Idempotency-Key protection, strict tenant isolation (anti-BOLA), per-merchant concurrency fairness, and
+    transactional audit trails. Synthetic data only — no real cards or money.
 servers:
   - url: http://127.0.0.1:8080
     description: Local / Codespaces development server (HTTP allowed only for loopback)
@@ -67,6 +67,7 @@ components:
         reference:
           type: string
           maxLength: 128
+          description: Optional merchant reference; ASCII control characters (including NUL) are rejected.
           example: order-1001
     Payment:
       type: object
@@ -122,6 +123,9 @@ components:
           format: date-time
     ErrorResponse:
       type: object
+      required:
+        - error
+        - message
       properties:
         error:
           type: string
@@ -142,6 +146,10 @@ paths:
           description: Service ready
         "503":
           description: Backing store unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/accounts:
     get:
       summary: List accounts belonging to the authenticated merchant
@@ -150,8 +158,21 @@ paths:
       responses:
         "200":
           description: Merchant accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accounts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Account"
         "401":
           description: Missing or invalid bearer JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/payments:
     post:
       summary: Execute an idempotent double-entry internal payment between two accounts owned by the merchant
@@ -165,6 +186,7 @@ paths:
             type: string
             minLength: 1
             maxLength: 128
+          description: Client-generated idempotency key; ASCII control characters (including NUL) are rejected.
       requestBody:
         required: true
         content:
@@ -191,17 +213,65 @@ paths:
               schema:
                 $ref: "#/components/schemas/Payment"
         "400":
-          description: Validation error (malformed JSON, unknown field, invalid reference > 128 runes, or missing/oversized Idempotency-Key)
+          description: Validation error (malformed JSON, unknown field, control characters, reference > 128 runes, or missing/invalid Idempotency-Key)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Source or destination account not found, belongs to another merchant, or is SYSTEM_TREASURY
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: Idempotency-Key reused with different payment parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
           description: Request payload exceeds 1 MiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "422":
           description: Insufficient funds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-merchant concurrent payment limit exceeded; safe to retry with the same Idempotency-Key
+          headers:
+            Retry-After:
+              description: Minimum seconds before retrying
+              schema:
+                type: string
+                example: "1"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Transient lock/statement/capacity timeout; payment outcome may be uncertain — retry with the same Idempotency-Key
+          headers:
+            Retry-After:
+              description: Minimum seconds before retrying
+              schema:
+                type: string
+                example: "1"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/payments/{id}:
     get:
       summary: Fetch a payment owned by the authenticated merchant
@@ -217,10 +287,28 @@ paths:
       responses:
         "200":
           description: Payment details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "400":
+          description: Invalid payment UUID format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Payment not found or belongs to another merchant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/audit-events:
     get:
       summary: List paginated audit events belonging to the authenticated merchant (newest first)
@@ -245,7 +333,28 @@ paths:
       responses:
         "200":
           description: Paginated audit trail entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEvent"
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
         "400":
-          description: Invalid pagination parameters
+          description: Invalid pagination parameters (non-integer, limit < 1, limit > 200, or offset < 0)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"

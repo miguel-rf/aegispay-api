@@ -38,12 +38,12 @@ var (
 	ErrInsufficientFunds     = errors.New("insufficient funds")
 	ErrInvalidAmount         = errors.New("amount_cents must be greater than zero")
 	ErrInvalidCurrency       = errors.New("currency must be a 3-letter ISO code")
-	ErrInvalidReference      = errors.New("reference must not exceed 128 characters")
+	ErrInvalidReference      = errors.New("reference must be valid UTF-8, max 128 chars, without control characters")
 	ErrCurrencyMismatch      = errors.New("account currency does not match payment currency")
 	ErrSameAccount           = errors.New("source and destination accounts must differ")
 	ErrIdempotencyConflict   = errors.New("idempotency key reused with different payment parameters")
 	ErrMissingIdempotencyKey = errors.New("Idempotency-Key header is required")
-	ErrIdempotencyKeyTooLong = errors.New("Idempotency-Key header must not exceed 128 characters")
+	ErrInvalidIdempotencyKey = errors.New("Idempotency-Key must be 1..128 valid UTF-8 chars without control characters")
 )
 
 // IsReservedMerchant reports whether merchantID matches the reserved SYSTEM identifier.
@@ -93,6 +93,17 @@ type LedgerEntry struct {
 	CreatedAt         time.Time `json:"created_at"`
 }
 
+// FundingTransaction records an explicit administrative treasury funding posting.
+type FundingTransaction struct {
+	ID                   uuid.UUID
+	MerchantID           string
+	TreasuryAccountID    uuid.UUID
+	DestinationAccountID uuid.UUID
+	AmountCents          int64
+	Currency             string
+	CreatedAt            time.Time
+}
+
 // AuditEvent is a transactional traceability record whose metadata preserves exact JSON encoding.
 type AuditEvent struct {
 	ID             uuid.UUID       `json:"id"`
@@ -115,7 +126,7 @@ type CreatePaymentRequest struct {
 	Reference            string    `json:"reference,omitempty"`
 }
 
-// Validate normalizes and strictly checks domain invariants without silently truncating input.
+// Validate normalizes and strictly checks domain invariants without silently truncating or accepting control chars.
 func (r *CreatePaymentRequest) Validate() error {
 	if r.AmountCents <= 0 {
 		return ErrInvalidAmount
@@ -136,7 +147,7 @@ func (r *CreatePaymentRequest) Validate() error {
 		return ErrSameAccount
 	}
 	r.Reference = strings.TrimSpace(r.Reference)
-	if !utf8.ValidString(r.Reference) || utf8.RuneCountInString(r.Reference) > MaxReferenceRunes {
+	if !utf8.ValidString(r.Reference) || utf8.RuneCountInString(r.Reference) > MaxReferenceRunes || hasControlChar(r.Reference) {
 		return ErrInvalidReference
 	}
 	return nil
@@ -162,33 +173,39 @@ type PaymentResult struct {
 	Replayed bool    `json:"replayed"`
 }
 
-// ReconciliationReport summarizes full accounting integrity across transactions, payments, and account balances.
+// ReconciliationReport summarizes full accounting and audit integrity on a single consistent snapshot.
 type ReconciliationReport struct {
 	UnbalancedTransactions     int `json:"unbalanced_transactions"`
 	OrphanOrMismatchedPayments int `json:"orphan_or_mismatched_payments"`
+	OrphanLedgerTransactions   int `json:"orphan_ledger_transactions"`
+	CurrencyMismatches         int `json:"currency_mismatches"`
 	AccountBalanceMismatches   int `json:"account_balance_mismatches"`
+	AuditEventMismatches       int `json:"audit_event_mismatches"`
 }
 
-// OK returns true only when every double-entry, payment-leg, and account-balance check passes.
+// OK returns true only when every accounting, origin, currency, balance, and audit check passes.
 func (r ReconciliationReport) OK() bool {
 	return r.UnbalancedTransactions == 0 &&
 		r.OrphanOrMismatchedPayments == 0 &&
-		r.AccountBalanceMismatches == 0
+		r.OrphanLedgerTransactions == 0 &&
+		r.CurrencyMismatches == 0 &&
+		r.AccountBalanceMismatches == 0 &&
+		r.AuditEventMismatches == 0
 }
 
-// ValidateIdempotencyKey enforces presence and rune length bounds.
+// ValidateIdempotencyKey enforces presence, rune bounds, and absence of control characters.
 func ValidateIdempotencyKey(raw string) (string, error) {
 	key := strings.TrimSpace(raw)
 	if key == "" {
 		return "", ErrMissingIdempotencyKey
 	}
-	if !utf8.ValidString(key) || utf8.RuneCountInString(key) > MaxIdempotencyKeyRunes {
-		return "", ErrIdempotencyKeyTooLong
+	if !utf8.ValidString(key) || utf8.RuneCountInString(key) > MaxIdempotencyKeyRunes || hasControlChar(key) {
+		return "", ErrInvalidIdempotencyKey
 	}
 	return key, nil
 }
 
-// NormalizePagination bounds limit/offset to prevent unbounded memory consumption.
+// NormalizePagination bounds limit/offset for store-level calls.
 func NormalizePagination(limit, offset int) (int, int) {
 	if limit <= 0 {
 		limit = DefaultAuditLimit
@@ -200,6 +217,15 @@ func NormalizePagination(limit, offset int) (int, int) {
 		offset = 0
 	}
 	return limit, offset
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneRawJSON(in json.RawMessage) json.RawMessage {

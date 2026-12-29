@@ -6,6 +6,12 @@
 
 ---
 
+## 0. Prerrequisito operativo (entorno regulado real)
+
+* Antes de entrar en operación real como entidad de pago supervisada en España, la entidad debe disponer de **alta previa activa en el servicio PIR (Portal de Incidentes y Riesgos)** de la Sede Electrónica del Banco de España para poder cursar notificaciones DORA dentro de plazo (y credenciales válidas en la Plataforma Única de Notificación CRA para `aegispay-cli` / `pkg/sdk`).
+
+---
+
 ## 1. Registro inicial y responsables (< 15 minutos)
 
 * **Responsable en laboratorio:** mantenedor del repositorio (suplente: N/A en proyecto individual; en producción, guardia de SecOps / SRE).
@@ -29,13 +35,14 @@
 
 1. Comprobar logs de acceso desde el timestamp del commit hasta el timestamp de revocación:
    * **Azure:** *Entra ID Sign-in logs* y *Azure Activity Log*.
-   * **AegisPay:** logs estructurados (`security.auth_failed`, `security.access_not_found_or_denied`, `security.idempotency_conflict`) y tabla `audit_events` en PostgreSQL.
+   * **AegisPay:** logs estructurados (`security.auth_failed`, `security.access_not_found_or_denied`, `security.idempotency_conflict`, `security.rate_limited`) y tabla `audit_events` en PostgreSQL.
    * **GitHub:** *Audit Log* de cuenta / organización.
 2. **Evaluación manual de obligaciones (mientras `aegispay-sec-engine assess` permanece planificado):**
-   * Aplicar los criterios de clasificación de incidente grave del [Reglamento Delegado (UE) 2024/1772](https://eur-lex.europa.eu/legal-content/ES/TXT/PDF/?uri=OJ%3AL_202401772#page=7) y la regla única de plazos documentada en [ADR-001](https://github.com/miguel-rf/aegispay-devsecops-hub/blob/main/docs/adr/ADR-001-regulatory-scope-dora-cra-nis2-ens.md):
-     * **Notificación inicial DORA:** dentro de las **4 horas** desde la clasificación como incidente grave y **sin superar 24 horas** desde el primer conocimiento (con la excepción legal de 4 horas desde clasificación si dicha clasificación se produce pasadas las primeras 24 horas).
+   * Aplicar los criterios de clasificación de incidente grave del [Reglamento Delegado (UE) 2024/1772](https://eur-lex.europa.eu/legal-content/ES/TXT/PDF/?uri=OJ%3AL_202401772#page=7) y los plazos documentados en [ADR-001](https://github.com/miguel-rf/aegispay-devsecops-hub/blob/main/docs/adr/ADR-001-regulatory-scope-dora-cra-nis2-ens.md):
+     * **Notificación inicial DORA (vía PIR del Banco de España):** dentro de las **4 horas** desde la clasificación como incidente grave y **sin superar 24 horas** desde el primer conocimiento (con la excepción legal de 4 horas desde clasificación si dicha clasificación se produce pasadas las primeras 24 horas, y las reglas de fin de semana/festivo de los apdos. 5.4–5.6 del Reg. Delegado 2025/301 cuando apliquen).
      * **Informe intermedio:** en **72 horas** desde la notificación inicial.
      * **Informe final:** en **1 mes** desde el último informe intermedio aplicable.
+     * **Comunicación a clientes (DORA Art. 19.3):** evaluar sin demora si el incidente afecta a los intereses financieros de los comercios/clientes; en caso afirmativo, comunicarles el incidente y las medidas de mitigación adoptadas sin demora indebida.
 
 ---
 

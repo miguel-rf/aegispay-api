@@ -13,11 +13,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/miguel-rf/aegispay-api/migrations"
 )
 
 var validPGIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{1,62}$`)
 
-// PostgresStore implements Store using PostgreSQL ACID transactions, row locks, advisory locks, and bounded query timeouts.
+// PostgresStore implements Store and administrative Seeder using PostgreSQL ACID transactions,
+// row locks, advisory locks, column-level role isolation, RLS, and bounded query timeouts.
 type PostgresStore struct {
 	pool *pgxpool.Pool
 }
@@ -54,8 +57,9 @@ func (s *PostgresStore) Close() {
 	s.pool.Close()
 }
 
-// ApplySchema serializes DDL execution via a session advisory lock so concurrent startups never collide.
-func (s *PostgresStore) ApplySchema(ctx context.Context, schemaSQL string) error {
+// ApplyMigrations applies each versioned SQL migration exactly once, tracked in schema_migrations
+// and serialized via a session advisory lock so live traffic and concurrent startups never collide.
+func (s *PostgresStore) ApplyMigrations(ctx context.Context, list []migrations.Migration) error {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migration connection: %w", err)
@@ -71,14 +75,46 @@ func (s *PostgresStore) ApplySchema(ctx context.Context, schemaSQL string) error
 		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended('aegispay:schema_migrate', 0))`)
 	}()
 
-	if _, err := conn.Exec(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
+	if _, err := conn.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`); err != nil {
+		return fmt.Errorf("ensure schema_migrations table: %w", err)
+	}
+
+	for _, m := range list {
+		var alreadyApplied bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.Version).Scan(&alreadyApplied); err != nil {
+			return fmt.Errorf("check migration %s: %w", m.Version, err)
+		}
+		if alreadyApplied {
+			continue
+		}
+
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", m.Version, err)
+		}
+		if _, err := tx.Exec(ctx, m.SQL); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("apply migration %s: %w", m.Version, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, m.Version); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("record migration %s: %w", m.Version, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit migration %s: %w", m.Version, err)
+		}
 	}
 	return nil
 }
 
-// EnsureAppRole creates or updates a least-privilege non-superuser runtime role
-// without UPDATE, DELETE, or TRUNCATE privileges on payments, ledger_entries, or audit_events.
+// EnsureAppRole creates or updates a least-privilege non-owner runtime role compatible with managed
+// PostgreSQL administrators (such as Azure PostgreSQL Flexible Server without SUPERUSER).
+// Grants ONLY SELECT + UPDATE(balance_cents) on accounts (no INSERT, no owner/currency edits),
+// SELECT + INSERT on payments/ledger_entries/audit_events (subject to RLS), and SELECT on funding_transactions.
 func (s *PostgresStore) EnsureAppRole(ctx context.Context, roleName, rolePassword string) error {
 	if !validPGIdentifier.MatchString(roleName) {
 		return fmt.Errorf("invalid postgres role identifier: %q", roleName)
@@ -107,16 +143,17 @@ DECLARE
     pw TEXT := current_setting('aegispay.app_pw');
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
-        EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', r, pw);
+        EXECUTE format('CREATE ROLE %I LOGIN NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', r, pw);
     ELSE
-        EXECUTE format('ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', r, pw);
+        EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', r, pw);
     END IF;
 
     REVOKE ALL ON SCHEMA public FROM PUBLIC;
     EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', r);
     EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', r);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE accounts TO %I', r);
+    EXECUTE format('GRANT SELECT, UPDATE (balance_cents) ON TABLE accounts TO %I', r);
     EXECUTE format('GRANT SELECT, INSERT ON TABLE payments, ledger_entries, audit_events TO %I', r);
+    EXECUTE format('GRANT SELECT ON TABLE funding_transactions TO %I', r);
 END
 $$;`
 
@@ -133,6 +170,8 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
+// SeedMerchant must be executed by the administrative/migration role (owner of tables),
+// not by the least-privilege runtime role aegispay_app.
 func (s *PostgresStore) SeedMerchant(ctx context.Context, merchantID string, initialBalanceCents int64, currency string) (uuid.UUID, uuid.UUID, error) {
 	merchantID = strings.TrimSpace(merchantID)
 	currency = strings.ToUpper(strings.TrimSpace(currency))
@@ -212,6 +251,13 @@ func (s *PostgresStore) SeedMerchant(ctx context.Context, merchantID string, ini
 
 	if initialBalanceCents > 0 {
 		txID := uuid.New()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO funding_transactions (id, merchant_id, treasury_account_id, destination_account_id, amount_cents, currency)
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			txID, merchantID, treasuryID, opID, initialBalanceCents, currency,
+		); err != nil {
+			return uuid.Nil, uuid.Nil, fmt.Errorf("insert funding transaction: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents - $1 WHERE id = $2`, initialBalanceCents, treasuryID); err != nil {
 			return uuid.Nil, uuid.Nil, err
 		}
@@ -526,10 +572,25 @@ func (s *PostgresStore) ListAuditEvents(ctx context.Context, merchantID string, 
 	return events, rows.Err()
 }
 
+// ReconcileLedger executes all 6 accounting, origin, currency, balance, and audit checks
+// inside a single REPEATABLE READ READ ONLY snapshot with a dedicated 30s statement_timeout.
 func (s *PostgresStore) ReconcileLedger(ctx context.Context) (*ReconciliationReport, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("begin reconciliation snapshot tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '30000ms'`); err != nil {
+		return nil, fmt.Errorf("set reconciliation timeout: %w", err)
+	}
+
 	report := &ReconciliationReport{}
 
-	if err := s.pool.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(*) FROM (
 			SELECT transaction_id, currency
 			FROM ledger_entries
@@ -542,7 +603,7 @@ func (s *PostgresStore) ReconcileLedger(ctx context.Context) (*ReconciliationRep
 		return nil, fmt.Errorf("reconcile transactions: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM payments p
 		WHERE NOT EXISTS (
@@ -565,7 +626,26 @@ func (s *PostgresStore) ReconcileLedger(ctx context.Context) (*ReconciliationRep
 		return nil, fmt.Errorf("reconcile payments: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM (
+			SELECT DISTINCT le.transaction_id
+			FROM ledger_entries le
+			LEFT JOIN payments p ON p.id = le.transaction_id
+			LEFT JOIN funding_transactions f ON f.id = le.transaction_id
+			WHERE p.id IS NULL AND f.id IS NULL
+		) AS orphan_entries`).Scan(&report.OrphanLedgerTransactions); err != nil {
+		return nil, fmt.Errorf("reconcile entry origins: %w", err)
+	}
+
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM ledger_entries le
+		JOIN accounts a ON a.id = le.account_id
+		WHERE le.currency <> a.currency`).Scan(&report.CurrencyMismatches); err != nil {
+		return nil, fmt.Errorf("reconcile currencies: %w", err)
+	}
+
+	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM accounts a
 		LEFT JOIN (
@@ -575,6 +655,19 @@ func (s *PostgresStore) ReconcileLedger(ctx context.Context) (*ReconciliationRep
 		) le ON le.account_id = a.id
 		WHERE a.balance_cents <> COALESCE(le.computed_balance, 0)`).Scan(&report.AccountBalanceMismatches); err != nil {
 		return nil, fmt.Errorf("reconcile account balances: %w", err)
+	}
+
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM payments p
+		WHERE (
+			SELECT COUNT(*)
+			FROM audit_events ae
+			WHERE ae.action = 'payment.posted'
+			  AND ae.merchant_id = p.merchant_id
+			  AND ae.resource_id = p.id::text
+		) <> 1`).Scan(&report.AuditEventMismatches); err != nil {
+		return nil, fmt.Errorf("reconcile audit events: %w", err)
 	}
 
 	return report, nil

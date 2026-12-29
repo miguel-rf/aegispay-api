@@ -3,7 +3,9 @@ package sdk_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +17,18 @@ import (
 	"github.com/miguel-rf/aegispay-api/pkg/sdk"
 )
 
-func TestSDKEnforcesHTTPSOutsideLoopback(t *testing.T) {
+func TestSDKEnforcesHTTPSURLHygieneAndBlocksRedirects(t *testing.T) {
 	if _, err := sdk.NewClient("http://api.aegispay.example", "tok", nil); !errors.Is(err, sdk.ErrInsecureTransport) {
 		t.Fatalf("expected ErrInsecureTransport for remote http:// URL, got %v", err)
+	}
+	for _, bad := range []string{
+		"https://user:pass@api.aegispay.example",
+		"https://api.aegispay.example?debug=1",
+		"https://api.aegispay.example#frag",
+	} {
+		if _, err := sdk.NewClient(bad, "tok", nil); err == nil {
+			t.Fatalf("expected baseURL %q to be rejected", bad)
+		}
 	}
 	if _, err := sdk.NewClient("https://api.aegispay.example", "tok", nil); err != nil {
 		t.Fatalf("expected https:// URL to be accepted, got %v", err)
@@ -26,6 +37,64 @@ func TestSDKEnforcesHTTPSOutsideLoopback(t *testing.T) {
 		if _, err := sdk.NewClient(localURL, "tok", nil); err != nil {
 			t.Fatalf("expected loopback URL %s to be accepted, got %v", localURL, err)
 		}
+	}
+
+	// Verify redirects are blocked and target server NEVER receives the Bearer token or payment body.
+	var secondServerHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secondServerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	callerClient := &http.Client{Timeout: 5 * time.Second}
+	client, err := sdk.NewClient(redirectSrv.URL, "secret-token-must-not-redirect", callerClient)
+	if err != nil {
+		t.Fatalf("new client failed: %v", err)
+	}
+	if callerClient.CheckRedirect != nil {
+		t.Fatal("sdk.NewClient mutated caller's *http.Client")
+	}
+
+	_, err = client.CreatePayment(context.Background(), "redir-key", sdk.CreatePaymentRequest{
+		SourceAccountID:      uuid.New(),
+		DestinationAccountID: uuid.New(),
+		AmountCents:          100,
+		Currency:             "EUR",
+	})
+	if !errors.Is(err, sdk.ErrRedirectBlocked) {
+		t.Fatalf("expected ErrRedirectBlocked, got %v", err)
+	}
+	if secondServerHits.Load() != 0 {
+		t.Fatalf("redirect target received %d hits; expected 0", secondServerHits.Load())
+	}
+}
+
+func TestSDKRejectsIncompleteEmptyPaymentJSON(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+
+	client, err := sdk.NewClient(ts.URL, "tok", ts.Client())
+	if err != nil {
+		t.Fatalf("new client failed: %v", err)
+	}
+	_, err = client.CreatePayment(context.Background(), "empty-json", sdk.CreatePaymentRequest{
+		SourceAccountID:      uuid.New(),
+		DestinationAccountID: uuid.New(),
+		AmountCents:          100,
+		Currency:             "EUR",
+	})
+	if !errors.Is(err, sdk.ErrIncompleteResponse) {
+		t.Fatalf("expected ErrIncompleteResponse on empty 200 {}, got %v", err)
 	}
 }
 

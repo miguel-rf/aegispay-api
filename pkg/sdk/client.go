@@ -16,7 +16,11 @@ import (
 	"github.com/google/uuid"
 )
 
-var ErrInsecureTransport = errors.New("insecure http:// URLs are only allowed for localhost/loopback; use https://")
+var (
+	ErrInsecureTransport  = errors.New("insecure http:// URLs are only allowed for localhost/loopback; use https://")
+	ErrRedirectBlocked    = errors.New("HTTP redirects are disabled by default to protect bearer tokens and payment semantics")
+	ErrIncompleteResponse = errors.New("incomplete or truncated payment response from server; outcome is uncertain")
+)
 
 // APIError represents a structured error response returned by AegisPay.
 type APIError struct {
@@ -27,6 +31,14 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("aegispay api error (status %d, code %s): %s", e.StatusCode, e.Code, e.Message)
+}
+
+// IsDefinitiveRejection reports whether the server returned a 4xx client/business rejection
+// where the payment was definitively not posted (except 408/429 which may warrant careful retry).
+func (e *APIError) IsDefinitiveRejection() bool {
+	return e.StatusCode >= 400 && e.StatusCode < 500 &&
+		e.StatusCode != http.StatusRequestTimeout &&
+		e.StatusCode != http.StatusTooManyRequests
 }
 
 // Account represents a merchant account returned by GET /v1/accounts.
@@ -75,7 +87,7 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient creates an authenticated SDK client enforcing HTTPS for all non-loopback targets.
+// NewClient creates an authenticated SDK client enforcing HTTPS outside loopback and blocking redirects.
 func NewClient(baseURL, bearerToken string, httpClient *http.Client) (*Client, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
@@ -85,6 +97,9 @@ func NewClient(baseURL, bearerToken string, httpClient *http.Client) (*Client, e
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" {
 		return nil, errors.New("baseURL must be a valid absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, errors.New("baseURL must not include userinfo, query parameters, or fragments")
 	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "https":
@@ -97,13 +112,21 @@ func NewClient(baseURL, bearerToken string, httpClient *http.Client) (*Client, e
 		return nil, fmt.Errorf("unsupported URL scheme %q: use https", parsed.Scheme)
 	}
 
+	// Clone client so we enforce CheckRedirect without mutating a caller-supplied *http.Client.
+	var cloned http.Client
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		cloned = http.Client{Timeout: 10 * time.Second}
+	} else {
+		cloned = *httpClient
 	}
+	cloned.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return ErrRedirectBlocked
+	}
+
 	return &Client{
 		baseURL:    baseURL,
 		token:      strings.TrimSpace(bearerToken),
-		httpClient: httpClient,
+		httpClient: &cloned,
 	}, nil
 }
 
@@ -203,7 +226,10 @@ func (c *Client) CreatePayment(ctx context.Context, idempotencyKey string, paylo
 
 	var payment Payment
 	if err := json.NewDecoder(resp.Body).Decode(&payment); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrIncompleteResponse, err)
+	}
+	if payment.ID == uuid.Nil || payment.Status == "" || payment.AmountCents <= 0 {
+		return nil, ErrIncompleteResponse
 	}
 	return &PaymentResponse{
 		Payment:  payment,
@@ -228,7 +254,10 @@ func (c *Client) GetPayment(ctx context.Context, paymentID uuid.UUID) (*Payment,
 
 	var payment Payment
 	if err := json.NewDecoder(resp.Body).Decode(&payment); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrIncompleteResponse, err)
+	}
+	if payment.ID == uuid.Nil || payment.Status == "" {
+		return nil, ErrIncompleteResponse
 	}
 	return &payment, nil
 }

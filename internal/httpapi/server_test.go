@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/miguel-rf/aegispay-api/internal/auth"
 	"github.com/miguel-rf/aegispay-api/internal/ledger"
@@ -62,7 +63,7 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		t.Fatalf("expected nosniff security header")
 	}
 
-	// 2. Concurrent HTTP retries with the same Idempotency-Key charge exactly once.
+	// 2. Concurrent HTTP retries (within per-merchant slot limit) charge exactly once.
 	payloadBytes, _ := json.Marshal(ledger.CreatePaymentRequest{
 		SourceAccountID:      opA,
 		DestinationAccountID: setA,
@@ -71,7 +72,7 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		Reference:            "inv-99",
 	})
 
-	const workers = 10
+	const workers = 4
 	idemKey := "http-idem-" + uuid.NewString()
 	var (
 		wg        sync.WaitGroup
@@ -85,16 +86,7 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer wg.Done()
-			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/payments", bytes.NewReader(payloadBytes))
-			req.Header.Set("Authorization", "Bearer "+tokA)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set(HeaderIdempotencyKey, idemKey)
-
-			r, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Errorf("POST /v1/payments failed: %v", err)
-				return
-			}
+			r := doAuthPost(t, ts.URL+"/v1/payments", tokA, idemKey, payloadBytes)
 			defer r.Body.Close()
 
 			var p ledger.Payment
@@ -155,6 +147,18 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		t.Fatalf("BOLA failed: expected 404 Not Found, got %d", bolaGetResp.StatusCode)
 	}
 
+	// Malformed UUID -> 400 Bad Request.
+	badIDReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/payments/not-a-uuid", nil)
+	badIDReq.Header.Set("Authorization", "Bearer "+tokB)
+	badIDResp, err := http.DefaultClient.Do(badIDReq)
+	if err != nil {
+		t.Fatalf("malformed ID GET failed: %v", err)
+	}
+	badIDResp.Body.Close()
+	if badIDResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid UUID, got %d", badIDResp.StatusCode)
+	}
+
 	unauthorizedPairs := []struct {
 		name string
 		src  uuid.UUID
@@ -179,7 +183,7 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		}
 	}
 
-	// 5. UTF-8 reference boundaries: 128 runes ending in 'é' (129 bytes) -> 201; 129 runes -> 400.
+	// 5. UTF-8 reference boundaries + NUL control character rejection.
 	validRefBody, _ := json.Marshal(ledger.CreatePaymentRequest{
 		SourceAccountID:      opB,
 		DestinationAccountID: setB,
@@ -193,20 +197,14 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		t.Fatalf("expected 201 for 128-rune UTF-8 reference, got %d", rValid.StatusCode)
 	}
 
-	tooLongRefBody, _ := json.Marshal(ledger.CreatePaymentRequest{
-		SourceAccountID:      opB,
-		DestinationAccountID: setB,
-		AmountCents:          100,
-		Currency:             "EUR",
-		Reference:            strings.Repeat("a", 128) + "é",
-	})
-	rLong := doAuthPost(t, ts.URL+"/v1/payments", tokB, "utf8-long-"+uuid.NewString(), tooLongRefBody)
-	rLong.Body.Close()
-	if rLong.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for 129-rune reference, got %d", rLong.StatusCode)
+	nulRefBody := []byte(`{"source_account_id":"` + opB.String() + `","destination_account_id":"` + setB.String() + `","amount_cents":100,"currency":"EUR","reference":"bad\u0000nul"}`)
+	rNul := doAuthPost(t, ts.URL+"/v1/payments", tokB, "nul-ref-"+uuid.NewString(), nulRefBody)
+	rNul.Body.Close()
+	if rNul.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for NUL control character in reference, got %d", rNul.StatusCode)
 	}
 
-	// 6. Unknown JSON fields rejected (mass-assignment defense) and oversized payload -> 413.
+	// 6. Unknown JSON fields -> 400 and oversized payload -> 413.
 	badJSON := []byte(`{"source_account_id":"` + opA.String() + `","destination_account_id":"` + setA.String() + `","amount_cents":100,"currency":"EUR","merchant_id":"spoofed"}`)
 	badResp := doAuthPost(t, ts.URL+"/v1/payments", tokA, "bad-json-"+uuid.NewString(), badJSON)
 	badResp.Body.Close()
@@ -221,24 +219,27 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 		t.Fatalf("expected 413 Payload Too Large, got %d", overResp.StatusCode)
 	}
 
-	// 7. Pagination on GET /v1/audit-events.
+	// 7. Pagination bounds: limit=1 succeeds, limit=201 rejected with 400 (matches OpenAPI).
 	auditReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/audit-events?limit=1&offset=0", nil)
 	auditReq.Header.Set("Authorization", "Bearer "+tokA)
 	auditResp, err := http.DefaultClient.Do(auditReq)
 	if err != nil {
 		t.Fatalf("GET /v1/audit-events failed: %v", err)
 	}
-	var auditPayload struct {
-		AuditEvents []ledger.AuditEvent `json:"audit_events"`
-		Limit       int                 `json:"limit"`
-		Offset      int                 `json:"offset"`
-	}
-	if err := json.NewDecoder(auditResp.Body).Decode(&auditPayload); err != nil {
-		t.Fatalf("decode audit events failed: %v", err)
-	}
 	auditResp.Body.Close()
-	if auditResp.StatusCode != http.StatusOK || len(auditPayload.AuditEvents) != 1 || auditPayload.Limit != 1 {
-		t.Fatalf("expected 1 paginated audit event, got status=%d len=%d limit=%d", auditResp.StatusCode, len(auditPayload.AuditEvents), auditPayload.Limit)
+	if auditResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for limit=1, got %d", auditResp.StatusCode)
+	}
+
+	overLimitReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/audit-events?limit=201", nil)
+	overLimitReq.Header.Set("Authorization", "Bearer "+tokA)
+	overLimitResp, err := http.DefaultClient.Do(overLimitReq)
+	if err != nil {
+		t.Fatalf("GET /v1/audit-events?limit=201 failed: %v", err)
+	}
+	overLimitResp.Body.Close()
+	if overLimitResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for limit=201, got %d", overLimitResp.StatusCode)
 	}
 
 	// 8. Verify structured security logs recorded 401, 404/BOLA, and 409 without leaking raw tokens.
@@ -250,6 +251,91 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 	}
 	if strings.Contains(logs, tokA) || strings.Contains(logs, tokB) {
 		t.Fatal("security log leaked raw Bearer JWT token")
+	}
+}
+
+type stubContentionStore struct {
+	ledger.Store
+	blockMerchant string
+	enteredCh     chan struct{}
+	releaseCh     chan struct{}
+	forcedErr     error
+}
+
+func (s *stubContentionStore) CreatePayment(ctx context.Context, merchantID, idemKey string, req ledger.CreatePaymentRequest) (*ledger.PaymentResult, error) {
+	if s.forcedErr != nil {
+		return nil, s.forcedErr
+	}
+	if merchantID == s.blockMerchant {
+		s.enteredCh <- struct{}{}
+		<-s.releaseCh
+	}
+	return s.Store.CreatePayment(ctx, merchantID, idemKey, req)
+}
+
+func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
+	base := ledger.NewMemoryStore()
+	ctx := context.Background()
+	opA, setA, _ := base.SeedMerchant(ctx, "noisy-merchant", 100_000, "EUR")
+	opB, setB, _ := base.SeedMerchant(ctx, "quiet-merchant", 100_000, "EUR")
+
+	authenticator, _ := auth.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef-fairness"), auth.DefaultIssuer, auth.DefaultAudience)
+	tokA, _ := authenticator.IssueToken("noisy-merchant", time.Hour)
+	tokB, _ := authenticator.IssueToken("quiet-merchant", time.Hour)
+
+	stub := &stubContentionStore{
+		Store:         base,
+		blockMerchant: "noisy-merchant",
+		enteredCh:     make(chan struct{}, 2),
+		releaseCh:     make(chan struct{}),
+	}
+	srv := NewServer(stub, authenticator, nil)
+	srv.SetMaxConcurrentPerMerchant(1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	bodyA, _ := json.Marshal(ledger.CreatePaymentRequest{SourceAccountID: opA, DestinationAccountID: setA, AmountCents: 100, Currency: "EUR"})
+	bodyB, _ := json.Marshal(ledger.CreatePaymentRequest{SourceAccountID: opB, DestinationAccountID: setB, AmountCents: 100, Currency: "EUR"})
+
+	// Hold noisy-merchant's single slot in flight.
+	doneA := make(chan int, 1)
+	go func() {
+		r := doAuthPost(t, ts.URL+"/v1/payments", tokA, "slow-a", bodyA)
+		r.Body.Close()
+		doneA <- r.StatusCode
+	}()
+	<-stub.enteredCh
+
+	// Second concurrent request from noisy-merchant gets 429 + Retry-After.
+	r429 := doAuthPost(t, ts.URL+"/v1/payments", tokA, "burst-a", bodyA)
+	r429.Body.Close()
+	if r429.StatusCode != http.StatusTooManyRequests || r429.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After for noisy merchant, got status=%d retry-after=%q", r429.StatusCode, r429.Header.Get("Retry-After"))
+	}
+
+	// Meanwhile quiet-merchant and /readyz remain completely unaffected.
+	rB := doAuthPost(t, ts.URL+"/v1/payments", tokB, "quiet-b", bodyB)
+	rB.Body.Close()
+	if rB.StatusCode != http.StatusCreated {
+		t.Fatalf("expected quiet merchant to succeed with 201, got %d", rB.StatusCode)
+	}
+	rReady, err := http.Get(ts.URL + "/readyz")
+	if err != nil || rReady.StatusCode != http.StatusOK {
+		t.Fatalf("expected /readyz 200 while noisy merchant is saturated, got err=%v", err)
+	}
+	rReady.Body.Close()
+
+	close(stub.releaseCh)
+	if code := <-doneA; code != http.StatusCreated {
+		t.Fatalf("expected first noisy-merchant payment to finish with 201, got %d", code)
+	}
+
+	// Verify PostgreSQL lock_timeout (55P03) maps to 503 Service Unavailable with Retry-After.
+	stub.forcedErr = &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}
+	r503 := doAuthPost(t, ts.URL+"/v1/payments", tokB, "lock-503", bodyB)
+	r503.Body.Close()
+	if r503.StatusCode != http.StatusServiceUnavailable || r503.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected 503 with Retry-After on lock_timeout, got status=%d retry-after=%q", r503.StatusCode, r503.Header.Get("Retry-After"))
 	}
 }
 

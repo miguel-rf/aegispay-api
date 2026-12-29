@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -15,31 +16,43 @@ import (
 	"github.com/miguel-rf/aegispay-api/pkg/sdk"
 )
 
+const (
+	exitOK        = 0
+	exitRejected  = 1
+	exitUsage     = 2
+	exitUncertain = 3
+)
+
 // Version is overridden at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
 
 func main() {
-	if len(os.Args) < 2 {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) < 1 {
 		usage()
-		os.Exit(2)
+		return exitUsage
 	}
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "version":
 		fmt.Printf("aegispay-cli %s\n", Version)
+		return exitOK
 	case "health":
-		runHealth(os.Args[2:])
+		return runHealth(args[1:])
 	case "ready":
-		runReady(os.Args[2:])
+		return runReady(args[1:])
 	case "accounts":
-		runAccounts(os.Args[2:])
+		return runAccounts(args[1:])
 	case "pay":
-		runPay(os.Args[2:])
+		return runPay(args[1:])
 	case "payment":
-		runGetPayment(os.Args[2:])
+		return runGetPayment(args[1:])
 	default:
 		usage()
-		os.Exit(2)
+		return exitUsage
 	}
 }
 
@@ -50,6 +63,12 @@ Authentication:
   Set AEGISPAY_TOKEN in the environment or pass --token-file <path>.
   (Passing raw tokens as CLI arguments is intentionally unsupported to avoid ps/history leaks.)
 
+Exit codes:
+  0  Success
+  1  Definitive 4xx API rejection (payment was NOT posted; check 409 conflicts before changing key)
+  2  CLI usage / flag error
+  3  UNCERTAIN outcome (5xx, timeout, network error, or truncated response) — retry safely with the SAME --idempotency-key
+
 Usage:
   aegispay-cli version
   aegispay-cli health   [--url http://127.0.0.1:8080]
@@ -59,18 +78,18 @@ Usage:
   aegispay-cli payment  --id <uuid> [--url http://127.0.0.1:8080] [--token-file <path>]`)
 }
 
-func loadToken(tokenFile string) string {
+func loadToken(tokenFile string) (string, error) {
 	if path := strings.TrimSpace(tokenFile); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			fatalf(1, "failed to read --token-file %s: %v", path, err)
+			return "", fmt.Errorf("failed to read --token-file %s: %w", path, err)
 		}
-		return strings.TrimSpace(string(raw))
+		return strings.TrimSpace(string(raw)), nil
 	}
-	return strings.TrimSpace(os.Getenv("AEGISPAY_TOKEN"))
+	return strings.TrimSpace(os.Getenv("AEGISPAY_TOKEN")), nil
 }
 
-func newClient(baseURL, tokenFile string, requireToken bool) *sdk.Client {
+func newClient(baseURL, tokenFile string, requireToken bool) (*sdk.Client, error) {
 	if baseURL == "" {
 		baseURL = os.Getenv("AEGISPAY_URL")
 	}
@@ -79,64 +98,91 @@ func newClient(baseURL, tokenFile string, requireToken bool) *sdk.Client {
 	}
 	token := ""
 	if requireToken {
-		token = loadToken(tokenFile)
+		var err error
+		token, err = loadToken(tokenFile)
+		if err != nil {
+			return nil, err
+		}
 		if token == "" {
-			fatalf(1, "missing authentication token: set AEGISPAY_TOKEN or pass --token-file")
+			return nil, errors.New("missing authentication token: set AEGISPAY_TOKEN or pass --token-file")
 		}
 	}
-	c, err := sdk.NewClient(baseURL, token, nil)
-	if err != nil {
-		fatalf(1, "client configuration error: %v", err)
-	}
-	return c
+	return sdk.NewClient(baseURL, token, nil)
 }
 
-func runHealth(args []string) {
-	fs := flag.NewFlagSet("health", flag.ExitOnError)
+func runHealth(args []string) int {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
 	url := fs.String("url", "", "AegisPay API base URL")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := newClient(*url, "", false).Health(ctx); err != nil {
-		fatalf(1, "health check failed: %v", err)
+	client, err := newClient(*url, "", false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitUsage
+	}
+	if err := client.Health(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "error: health check failed: %v\n", err)
+		return exitRejected
 	}
 	fmt.Println("status: ok")
+	return exitOK
 }
 
-func runReady(args []string) {
-	fs := flag.NewFlagSet("ready", flag.ExitOnError)
+func runReady(args []string) int {
+	fs := flag.NewFlagSet("ready", flag.ContinueOnError)
 	url := fs.String("url", "", "AegisPay API base URL")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := newClient(*url, "", false).Ready(ctx); err != nil {
-		fatalf(1, "readiness check failed: %v", err)
+	client, err := newClient(*url, "", false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitUsage
+	}
+	if err := client.Ready(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "error: readiness check failed: %v\n", err)
+		return exitRejected
 	}
 	fmt.Println("status: ready")
+	return exitOK
 }
 
-func runAccounts(args []string) {
-	fs := flag.NewFlagSet("accounts", flag.ExitOnError)
+func runAccounts(args []string) int {
+	fs := flag.NewFlagSet("accounts", flag.ContinueOnError)
 	url := fs.String("url", "", "AegisPay API base URL")
 	tokenFile := fs.String("token-file", "", "Path to file containing Bearer JWT")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	accounts, err := newClient(*url, *tokenFile, true).ListAccounts(ctx)
+	client, err := newClient(*url, *tokenFile, true)
 	if err != nil {
-		fatalf(1, "list accounts failed: %v", err)
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitUsage
+	}
+	accounts, err := client.ListAccounts(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: list accounts failed: %v\n", err)
+		return exitRejected
 	}
 	printJSON(accounts)
+	return exitOK
 }
 
-func runPay(args []string) {
-	fs := flag.NewFlagSet("pay", flag.ExitOnError)
+func runPay(args []string) int {
+	fs := flag.NewFlagSet("pay", flag.ContinueOnError)
 	url := fs.String("url", "", "AegisPay API base URL")
 	tokenFile := fs.String("token-file", "", "Path to file containing Bearer JWT")
 	fromStr := fs.String("from", "", "Source account UUID (owned by merchant)")
@@ -145,26 +191,37 @@ func runPay(args []string) {
 	currency := fs.String("currency", "EUR", "3-letter ISO currency code")
 	ref := fs.String("ref", "", "Optional payment reference (max 128 chars)")
 	idemKey := fs.String("idempotency-key", "", "REQUIRED Idempotency-Key reused safely on retries")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
 
 	key := strings.TrimSpace(*idemKey)
 	if key == "" {
-		fatalf(1, "--idempotency-key is required so retries after uncertain network failures never double-charge")
+		fmt.Fprintln(os.Stderr, "error: --idempotency-key is required so retries after uncertain failures never double-charge")
+		return exitUsage
 	}
 
 	fromID, err := uuid.Parse(*fromStr)
 	if err != nil {
-		fatalf(1, "invalid --from UUID: %v", err)
+		fmt.Fprintf(os.Stderr, "error: invalid --from UUID: %v\n", err)
+		return exitUsage
 	}
 	toID, err := uuid.Parse(*toStr)
 	if err != nil {
-		fatalf(1, "invalid --to UUID: %v", err)
+		fmt.Fprintf(os.Stderr, "error: invalid --to UUID: %v\n", err)
+		return exitUsage
+	}
+
+	client, err := newClient(*url, *tokenFile, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitUsage
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := newClient(*url, *tokenFile, true).CreatePayment(ctx, key, sdk.CreatePaymentRequest{
+	res, err := client.CreatePayment(ctx, key, sdk.CreatePaymentRequest{
 		SourceAccountID:      fromID,
 		DestinationAccountID: toID,
 		AmountCents:          *amount,
@@ -172,45 +229,67 @@ func runPay(args []string) {
 		Reference:            *ref,
 	})
 	if err != nil {
-		var apiErr *sdk.APIError
-		if errors.As(err, &apiErr) {
-			fatalf(1, "payment rejected by API: %v", apiErr)
-		}
-		// Exit code 2 distinguishes uncertain transport/timeout outcome from an explicit rejection.
-		fatalf(2, "payment outcome UNKNOWN (transport/timeout error: %v) — retry safely with the exact same --idempotency-key %q", err, key)
+		return classifyPaymentError(err, key)
 	}
 	printJSON(res)
+	return exitOK
 }
 
-func runGetPayment(args []string) {
-	fs := flag.NewFlagSet("payment", flag.ExitOnError)
+// classifyPaymentError separates definitive 4xx rejections (exit 1) from uncertain 5xx/408/429/network/truncated outcomes (exit 3).
+func classifyPaymentError(err error, idempotencyKey string) int {
+	var apiErr *sdk.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusConflict {
+			fmt.Fprintf(os.Stderr, "error: idempotency conflict (409): key %q was already used with different payment parameters — inspect the original payment before issuing a new key (%v)\n", idempotencyKey, apiErr)
+			return exitRejected
+		}
+		if apiErr.IsDefinitiveRejection() {
+			fmt.Fprintf(os.Stderr, "error: payment rejected by API (%d %s): %s\n", apiErr.StatusCode, apiErr.Code, apiErr.Message)
+			return exitRejected
+		}
+		fmt.Fprintf(os.Stderr, "error: payment outcome UNKNOWN (HTTP %d: %v) — keep and retry with the EXACT same --idempotency-key %q\n", apiErr.StatusCode, apiErr, idempotencyKey)
+		return exitUncertain
+	}
+
+	fmt.Fprintf(os.Stderr, "error: payment outcome UNKNOWN (%v) — keep and retry with the EXACT same --idempotency-key %q\n", err, idempotencyKey)
+	return exitUncertain
+}
+
+func runGetPayment(args []string) int {
+	fs := flag.NewFlagSet("payment", flag.ContinueOnError)
 	url := fs.String("url", "", "AegisPay API base URL")
 	tokenFile := fs.String("token-file", "", "Path to file containing Bearer JWT")
 	idStr := fs.String("id", "", "Payment UUID")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
 
 	paymentID, err := uuid.Parse(*idStr)
 	if err != nil {
-		fatalf(1, "invalid --id UUID: %v", err)
+		fmt.Fprintf(os.Stderr, "error: invalid --id UUID: %v\n", err)
+		return exitUsage
+	}
+
+	client, err := newClient(*url, *tokenFile, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitUsage
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	payment, err := newClient(*url, *tokenFile, true).GetPayment(ctx, paymentID)
+	payment, err := client.GetPayment(ctx, paymentID)
 	if err != nil {
-		fatalf(1, "get payment failed: %v", err)
+		fmt.Fprintf(os.Stderr, "error: get payment failed: %v\n", err)
+		return exitRejected
 	}
 	printJSON(payment)
+	return exitOK
 }
 
 func printJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
-}
-
-func fatalf(code int, format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
-	os.Exit(code)
 }

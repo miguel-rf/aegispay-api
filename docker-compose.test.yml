@@ -1,0 +1,19 @@
+# Isolated ephemeral PostgreSQL 17 instance exclusively for `make test-postgres`.
+# Runs on 127.0.0.1:5433 with database name ending in `_test` (required by test guardrail)
+# and tmpfs storage so demo data and runtime roles in docker-compose.yml are never touched.
+services:
+  postgres_test:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aegispay_test_admin
+      POSTGRES_PASSWORD: ${POSTGRES_TEST_PASSWORD:?Set POSTGRES_TEST_PASSWORD or run via 'make test-postgres'}
+      POSTGRES_DB: aegispay_test
+    ports:
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegispay_test_admin -d aegispay_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

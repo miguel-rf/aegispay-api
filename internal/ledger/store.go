@@ -6,11 +6,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// Store defines the transactional ledger and audit contract shared by PostgresStore and MemoryStore.
+// Store defines the runtime transactional ledger and audit contract shared by PostgresStore and MemoryStore.
 type Store interface {
-	// SeedMerchant ensures a non-SYSTEM merchant has OPERATING and SETTLEMENT accounts funded via double-entry from SYSTEM_TREASURY.
-	SeedMerchant(ctx context.Context, merchantID string, initialBalanceCents int64, currency string) (operatingID, settlementID uuid.UUID, err error)
-
 	// ListAccounts returns only the accounts owned by merchantID (enforcing tenant isolation / anti-BOLA).
 	ListAccounts(ctx context.Context, merchantID string) ([]Account, error)
 
@@ -24,9 +21,15 @@ type Store interface {
 	// ListAuditEvents returns paginated audit records belonging to merchantID ordered newest-first.
 	ListAuditEvents(ctx context.Context, merchantID string, limit, offset int) ([]AuditEvent, error)
 
-	// ReconcileLedger verifies per-(transaction_id, currency) balance, payment-to-entry matching, and account balances.
+	// ReconcileLedger verifies double-entry balance, payment legs, entry origins, currencies, account balances, and audit events.
 	ReconcileLedger(ctx context.Context) (*ReconciliationReport, error)
 
 	// Ping verifies backing store availability for readiness probes.
 	Ping(ctx context.Context) error
+}
+
+// Seeder is an administrative capability kept separate from normal runtime request handling.
+// In PostgreSQL, SeedMerchant requires the administrative owner role (not the least-privilege runtime role).
+type Seeder interface {
+	SeedMerchant(ctx context.Context, merchantID string, initialBalanceCents int64, currency string) (operatingID, settlementID uuid.UUID, err error)
 }

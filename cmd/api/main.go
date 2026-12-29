@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,31 +24,12 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	useMemory := flag.Bool("memory", false, "run with in-memory store (development/demo only)")
-	migrateOnly := flag.Bool("migrate-only", false, "apply schema migrations and optional app role setup, then exit")
-	issueDevToken := flag.String("issue-dev-token", "", "issue a short-lived (15m) development JWT for merchant_id to stdout and exit")
+	migrateOnly := flag.Bool("migrate-only", false, "apply versioned migrations, optional app role setup, and optional demo seed, then exit")
+	seedDemo := flag.Bool("seed-demo", false, "seed synthetic demo merchant accounts during --migrate-only (requires admin role)")
+	reconcileOnly := flag.Bool("reconcile-only", false, "run full consistent-snapshot ledger reconciliation and exit non-zero on discrepancy")
 	flag.Parse()
 
-	if strings.TrimSpace(*issueDevToken) != "" {
-		jwtSecret, err := readSecret("AEGISPAY_JWT_SECRET", "AEGISPAY_JWT_SECRET_FILE")
-		if err != nil {
-			logger.Error("failed to read JWT signing secret", "error", err)
-			os.Exit(1)
-		}
-		authenticator, err := auth.NewAuthenticator([]byte(jwtSecret), auth.DefaultIssuer, auth.DefaultAudience)
-		if err != nil {
-			logger.Error("invalid JWT signing configuration", "error", err)
-			os.Exit(1)
-		}
-		tok, err := authenticator.IssueToken(strings.TrimSpace(*issueDevToken), 15*time.Minute)
-		if err != nil {
-			logger.Error("failed to issue development token", "error", err)
-			os.Exit(1)
-		}
-		fmt.Println(tok)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
 	if *migrateOnly {
@@ -63,11 +45,11 @@ func main() {
 		}
 		defer pgStore.Close()
 
-		if err := pgStore.ApplySchema(ctx, migrations.InitSQL); err != nil {
+		if err := pgStore.ApplyMigrations(ctx, migrations.All()); err != nil {
 			logger.Error("schema migration failed", "error", err)
 			os.Exit(1)
 		}
-		logger.Info("database schema applied")
+		logger.Info("versioned database migrations applied")
 
 		appUser := strings.TrimSpace(os.Getenv("AEGISPAY_APP_DB_USER"))
 		if appUser != "" {
@@ -82,6 +64,48 @@ func main() {
 			}
 			logger.Info("least-privilege runtime role verified", "role", appUser)
 		}
+
+		if *seedDemo || strings.EqualFold(os.Getenv("AEGISPAY_SEED_DEMO"), "true") {
+			opA, setA, err := pgStore.SeedMerchant(ctx, "merchant-demo-alpha", 100_000, "EUR")
+			if err != nil {
+				logger.Error("failed to seed demo merchant", "error", err)
+				os.Exit(1)
+			}
+			logger.Info("synthetic demo merchant seeded by admin role",
+				"merchant_id", "merchant-demo-alpha",
+				"operating_account_id", opA.String(),
+				"settlement_account_id", setA.String(),
+			)
+		}
+		return
+	}
+
+	if *reconcileOnly {
+		dbURL, err := readSecret("AEGISPAY_DATABASE_URL", "AEGISPAY_DATABASE_URL_FILE")
+		if err != nil || dbURL == "" {
+			logger.Error("database connection string required for --reconcile-only", "error", err)
+			os.Exit(1)
+		}
+		pgStore, err := ledger.NewPostgresStore(ctx, dbURL)
+		if err != nil {
+			logger.Error("failed to connect postgres for reconciliation", "error", err)
+			os.Exit(1)
+		}
+		defer pgStore.Close()
+
+		report, err := pgStore.ReconcileLedger(ctx)
+		if err != nil {
+			logger.Error("ledger reconciliation query failed", "error", err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+		if !report.OK() {
+			logger.Error("ledger reconciliation detected discrepancies", "report", report)
+			os.Exit(1)
+		}
+		logger.Info("ledger reconciliation passed")
 		return
 	}
 
@@ -104,7 +128,20 @@ func main() {
 
 	if *useMemory || strings.EqualFold(os.Getenv("AEGISPAY_STORE"), "memory") {
 		logger.Warn("starting with in-memory store — not suitable for production")
-		store = ledger.NewMemoryStore()
+		memStore := ledger.NewMemoryStore()
+		if strings.EqualFold(os.Getenv("AEGISPAY_SEED_DEMO"), "true") {
+			opA, setA, err := memStore.SeedMerchant(ctx, "merchant-demo-alpha", 100_000, "EUR")
+			if err != nil {
+				logger.Error("failed to seed in-memory demo merchant", "error", err)
+				os.Exit(1)
+			}
+			logger.Info("synthetic in-memory demo merchant ready",
+				"merchant_id", "merchant-demo-alpha",
+				"operating_account_id", opA.String(),
+				"settlement_account_id", setA.String(),
+			)
+		}
+		store = memStore
 		cleanup = func() {}
 	} else {
 		dbURL, err := readSecret("AEGISPAY_DATABASE_URL", "AEGISPAY_DATABASE_URL_FILE")
@@ -117,31 +154,10 @@ func main() {
 			logger.Error("failed to initialize postgres store", "error", err)
 			os.Exit(1)
 		}
-		if strings.EqualFold(os.Getenv("AEGISPAY_AUTO_MIGRATE"), "true") {
-			if err := pgStore.ApplySchema(ctx, migrations.InitSQL); err != nil {
-				logger.Error("failed to apply schema migration", "error", err)
-				pgStore.Close()
-				os.Exit(1)
-			}
-			logger.Info("database schema verified")
-		}
 		store = pgStore
 		cleanup = pgStore.Close
 	}
 	defer cleanup()
-
-	if strings.EqualFold(os.Getenv("AEGISPAY_SEED_DEMO"), "true") {
-		opA, setA, err := store.SeedMerchant(ctx, "merchant-demo-alpha", 100_000, "EUR")
-		if err != nil {
-			logger.Error("failed to seed demo merchant", "error", err)
-			os.Exit(1)
-		}
-		logger.Info("synthetic demo merchant ready",
-			"merchant_id", "merchant-demo-alpha",
-			"operating_account_id", opA.String(),
-			"settlement_account_id", setA.String(),
-		)
-	}
 
 	apiSrv := httpapi.NewServer(store, authenticator, logger)
 	httpServer := &http.Server{

@@ -8,30 +8,37 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/miguel-rf/aegispay-api/internal/auth"
 	"github.com/miguel-rf/aegispay-api/internal/ledger"
 )
 
 const (
-	MaxRequestBodyBytes    = 1 << 20 // 1 MiB
-	HeaderIdempotencyKey   = "Idempotency-Key"
-	HeaderIdempotentReplay = "Idempotent-Replayed"
+	MaxRequestBodyBytes             = 1 << 20 // 1 MiB
+	HeaderIdempotencyKey            = "Idempotency-Key"
+	HeaderIdempotentReplay          = "Idempotent-Replayed"
+	DefaultMaxConcurrentPerMerchant = 4
 
 	readyzTimeout    = 3 * time.Second
 	readQueryTimeout = 5 * time.Second
 	paymentTimeout   = 8 * time.Second
 )
 
-// Server wires HTTP handlers, security headers, security logging, and JWT authentication over a ledger.Store.
+// Server wires HTTP handlers, security headers, per-merchant fairness limiting, security logging, and JWT auth.
 type Server struct {
-	store  ledger.Store
-	auth   *auth.Authenticator
-	logger *slog.Logger
-	mux    *http.ServeMux
+	store                   ledger.Store
+	auth                    *auth.Authenticator
+	logger                  *slog.Logger
+	mux                     *http.ServeMux
+	maxConcurrentPerAccount int
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]int
 }
 
 // NewServer constructs a hardened HTTP handler for the AegisPay API.
@@ -40,13 +47,24 @@ func NewServer(store ledger.Store, authenticator *auth.Authenticator, logger *sl
 		logger = slog.Default()
 	}
 	s := &Server{
-		store:  store,
-		auth:   authenticator,
-		logger: logger,
-		mux:    http.NewServeMux(),
+		store:                   store,
+		auth:                    authenticator,
+		logger:                  logger,
+		mux:                     http.NewServeMux(),
+		maxConcurrentPerAccount: DefaultMaxConcurrentPerMerchant,
+		inFlight:                make(map[string]int),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetMaxConcurrentPerMerchant overrides the per-merchant concurrent payment limit (primarily for tests/tuning).
+func (s *Server) SetMaxConcurrentPerMerchant(n int) {
+	if n > 0 {
+		s.inFlightMu.Lock()
+		s.maxConcurrentPerAccount = n
+		s.inFlightMu.Unlock()
+	}
 }
 
 // Handler returns the root http.Handler with defensive security headers applied.
@@ -62,6 +80,26 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/payments", s.requireAuth(http.HandlerFunc(s.handleCreatePayment)))
 	s.mux.Handle("GET /v1/payments/{id}", s.requireAuth(http.HandlerFunc(s.handleGetPayment)))
 	s.mux.Handle("GET /v1/audit-events", s.requireAuth(http.HandlerFunc(s.handleListAuditEvents)))
+}
+
+func (s *Server) acquireMerchantSlot(merchantID string) bool {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlight[merchantID] >= s.maxConcurrentPerAccount {
+		return false
+	}
+	s.inFlight[merchantID]++
+	return true
+}
+
+func (s *Server) releaseMerchantSlot(merchantID string) {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if cur := s.inFlight[merchantID]; cur <= 1 {
+		delete(s.inFlight, merchantID)
+	} else {
+		s.inFlight[merchantID] = cur - 1
+	}
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
@@ -132,8 +170,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 
 	accounts, err := s.store.ListAccounts(ctx, merchantID)
 	if err != nil {
-		s.logger.Error("list accounts failed", "merchant_id", merchantID, "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "unable to retrieve accounts")
+		s.handleDomainError(w, r, merchantID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
@@ -145,6 +182,23 @@ func (s *Server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "missing merchant identity")
 		return
 	}
+
+	// Single end-to-end budget covering body parsing and DB transaction.
+	ctx, cancel := context.WithTimeout(r.Context(), paymentTimeout)
+	defer cancel()
+
+	if !s.acquireMerchantSlot(merchantID) {
+		s.logger.Warn("security.rate_limited",
+			"merchant_id", merchantID,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"remote_addr", r.RemoteAddr,
+		)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "too_many_requests", "too many concurrent payment requests for merchant")
+		return
+	}
+	defer s.releaseMerchantSlot(merchantID)
 
 	idempotencyKey, err := ledger.ValidateIdempotencyKey(r.Header.Get(HeaderIdempotencyKey))
 	if err != nil {
@@ -174,9 +228,6 @@ func (s *Server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), paymentTimeout)
-	defer cancel()
 
 	res, err := s.store.CreatePayment(ctx, merchantID, idempotencyKey, req)
 	if err != nil {
@@ -235,8 +286,8 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if rawLimit := q.Get("limit"); rawLimit != "" {
 		v, err := strconv.Atoi(rawLimit)
-		if err != nil || v <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_pagination", "limit must be a positive integer")
+		if err != nil || v <= 0 || v > ledger.MaxAuditLimit {
+			writeError(w, http.StatusBadRequest, "invalid_pagination", "limit must be an integer between 1 and 200")
 			return
 		}
 		limit = v
@@ -249,15 +300,13 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = v
 	}
-	limit, offset = ledger.NormalizePagination(limit, offset)
 
 	ctx, cancel := context.WithTimeout(r.Context(), readQueryTimeout)
 	defer cancel()
 
 	events, err := s.store.ListAuditEvents(ctx, merchantID, limit, offset)
 	if err != nil {
-		s.logger.Error("list audit events failed", "merchant_id", merchantID, "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "unable to retrieve audit events")
+		s.handleDomainError(w, r, merchantID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -271,8 +320,8 @@ func (s *Server) handleDomainError(w http.ResponseWriter, r *http.Request, merch
 	switch {
 	case errors.Is(err, ledger.ErrMissingIdempotencyKey):
 		writeError(w, http.StatusBadRequest, "missing_idempotency_key", err.Error())
-	case errors.Is(err, ledger.ErrIdempotencyKeyTooLong):
-		writeError(w, http.StatusBadRequest, "idempotency_key_too_long", err.Error())
+	case errors.Is(err, ledger.ErrInvalidIdempotencyKey):
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
 	case errors.Is(err, ledger.ErrInvalidReference):
 		writeError(w, http.StatusBadRequest, "invalid_reference", err.Error())
 	case errors.Is(err, ledger.ErrInvalidAmount),
@@ -298,10 +347,34 @@ func (s *Server) handleDomainError(w http.ResponseWriter, r *http.Request, merch
 			"remote_addr", r.RemoteAddr,
 		)
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+	case isTemporaryContention(err):
+		s.logger.Warn("service.temporary_contention",
+			"merchant_id", merchantID,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"error", err,
+		)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "service_busy", "service temporarily busy; retry safely with the same Idempotency-Key")
 	default:
 		s.logger.Error("unexpected ledger error", "merchant_id", merchantID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
+}
+
+func isTemporaryContention(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// 55P03 = lock_not_available (lock_timeout), 57014 = query_canceled (statement_timeout), 53300 = too_many_connections
+		switch pgErr.Code {
+		case "55P03", "57014", "53300":
+			return true
+		}
+	}
+	return false
 }
 
 func writeDecodeError(w http.ResponseWriter, err error) {

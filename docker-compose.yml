@@ -15,7 +15,8 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
-  # One-shot migration and least-privilege role bootstrap (runs as aegispay_admin, then exits).
+  # One-shot migration, least-privilege role bootstrap (column-level grants + RLS), and optional demo seed.
+  # Runs as table owner aegispay_admin and exits before the API starts.
   migrate:
     build:
       context: .
@@ -23,9 +24,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["--migrate-only"]
+    command: ["--migrate-only", "--seed-demo"]
     environment:
-      # Local loopback Compose exception: sslmode=disable is documented in STRIDE.md as lab-only.
+      # Lab-only Docker Compose internal bridge exception: sslmode=disable is documented in STRIDE.md.
+      # Production/AKS deployments require TLS (sslmode=verify-full) via managed PostgreSQL.
       AEGISPAY_DATABASE_URL: "postgres://aegispay_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
       AEGISPAY_APP_DB_USER: "aegispay_app"
       AEGISPAY_APP_DB_PASSWORD: ${POSTGRES_APP_PASSWORD:?Run 'make init-env' to generate local .env secrets}
@@ -35,7 +37,10 @@ services:
     cap_drop:
       - ALL
 
-  # Runtime API connects ONLY as least-privilege aegispay_app (no SUPERUSER, no UPDATE/DELETE on audit/payments/ledger).
+  # Runtime API connects ONLY as least-privilege aegispay_app:
+  # - SELECT + UPDATE(balance_cents) on accounts (RLS blocks SYSTEM_TREASURY edits)
+  # - SELECT + INSERT on payments, ledger_entries (RLS requires matching payment), audit_events
+  # - SELECT only on funding_transactions; cannot seed demo accounts or mutate history
   api:
     build:
       context: .
@@ -49,7 +54,6 @@ services:
       AEGISPAY_LISTEN_ADDR: ":8080"
       AEGISPAY_DATABASE_URL: "postgres://aegispay_app:${POSTGRES_APP_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
       AEGISPAY_JWT_SECRET: ${AEGISPAY_JWT_SECRET:?Run 'make init-env' to generate local .env secrets}
-      AEGISPAY_SEED_DEMO: "true"
     read_only: true
     security_opt:
       - no-new-privileges:true
