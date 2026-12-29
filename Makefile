@@ -28,7 +28,7 @@ init-env:
 			exit 1; \
 		fi; \
 		chmod 600 .env; \
-		echo ".env verified (all required keys present, mode 0600)."; \
+		echo ".env verified (all required keys present, mode 0600)." >&2; \
 	else \
 		umask 077; \
 		admin_val="$$(openssl rand -hex 20)"; \
@@ -41,7 +41,7 @@ init-env:
 		printf '%s=%s\n' AEGISPAY_JWT_SECRET "$$jwt_val" >> "$$tmp_env"; \
 		mv -f "$$tmp_env" .env; \
 		trap - EXIT; \
-		echo "Generated .env atomically with mode 0600 (ignored by Git and Docker)."; \
+		echo "Generated .env atomically with mode 0600 (ignored by Git and Docker)." >&2; \
 	fi
 
 install-hooks:

@@ -59,6 +59,20 @@ jobs:
           set -euo pipefail
           go test -race -count=1 -v ./...
 
+      - name: Verify Makefile init-env (stderr-only) & single-line dev-token output
+        run: |
+          set -euo pipefail
+          trap 'rm -f .env' EXIT
+          init_out="$(make -s init-env)"
+          test -z "${init_out}"
+          init_out2="$(make -s init-env)"
+          test -z "${init_out2}"
+          tok="$(make -s dev-token)"
+          line_count="$(printf '%s\n' "${tok}" | wc -l | tr -d ' ')"
+          echo "make -s dev-token output lines=${line_count}"
+          test "${line_count}" -eq 1
+          [[ "${tok}" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]
+
   postgres-integration:
     name: PostgreSQL 17 ACID, Least-Privilege Role & E2E Tests
     runs-on: ubuntu-latest

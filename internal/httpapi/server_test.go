@@ -273,6 +273,17 @@ func (s *stubContentionStore) CreatePayment(ctx context.Context, merchantID, ide
 	return s.Store.CreatePayment(ctx, merchantID, idemKey, req)
 }
 
+func (s *stubContentionStore) ListAuditEvents(ctx context.Context, merchantID string, limit, offset int) ([]ledger.AuditEvent, error) {
+	if s.forcedErr != nil {
+		return nil, s.forcedErr
+	}
+	if merchantID == s.blockMerchant {
+		s.enteredCh <- struct{}{}
+		<-s.releaseCh
+	}
+	return s.Store.ListAuditEvents(ctx, merchantID, limit, offset)
+}
+
 func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	base := ledger.NewMemoryStore()
 	ctx := context.Background()
@@ -328,6 +339,53 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	close(stub.releaseCh)
 	if code := <-doneA; code != http.StatusCreated {
 		t.Fatalf("expected first noisy-merchant payment to finish with 201, got %d", code)
+	}
+
+	// Verify read endpoints (e.g. GET /v1/audit-events) are also governed by the same per-merchant slot limiter.
+	stub.releaseCh = make(chan struct{})
+	doneReadA := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/audit-events?limit=200&offset=0", nil)
+		req.Header.Set("Authorization", "Bearer "+tokA)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			doneReadA <- 0
+			return
+		}
+		r.Body.Close()
+		doneReadA <- r.StatusCode
+	}()
+	<-stub.enteredCh
+
+	// Second concurrent read from noisy-merchant gets 429 + Retry-After.
+	reqRead429, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/audit-events?limit=50", nil)
+	reqRead429.Header.Set("Authorization", "Bearer "+tokA)
+	rRead429, err := http.DefaultClient.Do(reqRead429)
+	if err != nil {
+		t.Fatalf("concurrent read failed: %v", err)
+	}
+	rRead429.Body.Close()
+	if rRead429.StatusCode != http.StatusTooManyRequests || rRead429.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After for noisy merchant concurrent read, got status=%d retry-after=%q", rRead429.StatusCode, rRead429.Header.Get("Retry-After"))
+	}
+
+	// Quiet merchant read and /readyz remain completely unaffected while noisy merchant floods reads.
+	reqReadB, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/audit-events?limit=50", nil)
+	reqReadB.Header.Set("Authorization", "Bearer "+tokB)
+	rReadB, err := http.DefaultClient.Do(reqReadB)
+	if err != nil || rReadB.StatusCode != http.StatusOK {
+		t.Fatalf("expected quiet merchant read 200, got err=%v", err)
+	}
+	rReadB.Body.Close()
+	rReady2, err := http.Get(ts.URL + "/readyz")
+	if err != nil || rReady2.StatusCode != http.StatusOK {
+		t.Fatalf("expected /readyz 200 during read flood, got err=%v", err)
+	}
+	rReady2.Body.Close()
+
+	close(stub.releaseCh)
+	if code := <-doneReadA; code != http.StatusOK {
+		t.Fatalf("expected first noisy-merchant read to finish with 200, got %d", code)
 	}
 
 	// Verify PostgreSQL lock_timeout (55P03) maps to 503 Service Unavailable with Retry-After.
