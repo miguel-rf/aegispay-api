@@ -31,14 +31,14 @@ init-env:
 		echo ".env verified (all required keys present, mode 0600)."; \
 	else \
 		umask 077; \
-		admin_pw="$$(openssl rand -hex 20)"; \
-		app_pw="$$(openssl rand -hex 20)"; \
-		jwt_sec="$$(openssl rand -hex 32)"; \
+		admin_val="$$(openssl rand -hex 20)"; \
+		app_val="$$(openssl rand -hex 20)"; \
+		jwt_val="$$(openssl rand -hex 32)"; \
 		tmp_env="$$(mktemp .env.tmp.XXXXXX)"; \
 		trap 'rm -f "$$tmp_env"' EXIT; \
-		printf '%s=%s\n' POSTGRES_ADMIN_PASSWORD "$$admin_pw" >> "$$tmp_env"; \
-		printf '%s=%s\n' POSTGRES_APP_PASSWORD "$$app_pw" >> "$$tmp_env"; \
-		printf '%s=%s\n' AEGISPAY_JWT_SECRET "$$jwt_sec" >> "$$tmp_env"; \
+		printf '%s=%s\n' POSTGRES_ADMIN_PASSWORD "$$admin_val" >> "$$tmp_env"; \
+		printf '%s=%s\n' POSTGRES_APP_PASSWORD "$$app_val" >> "$$tmp_env"; \
+		printf '%s=%s\n' AEGISPAY_JWT_SECRET "$$jwt_val" >> "$$tmp_env"; \
 		mv -f "$$tmp_env" .env; \
 		trap - EXIT; \
 		echo "Generated .env atomically with mode 0600 (ignored by Git and Docker)."; \
@@ -56,11 +56,11 @@ test:
 
 test-postgres:
 	@set -eu; \
-	test_pw="$$(openssl rand -hex 20)"; \
-	cleanup() { POSTGRES_TEST_PASSWORD="$$test_pw" docker compose -f docker-compose.test.yml down -v >/dev/null 2>&1 || true; }; \
+	test_val="$$(openssl rand -hex 20)"; \
+	cleanup() { POSTGRES_TEST_PASSWORD="$$test_val" docker compose -f docker-compose.test.yml down -v >/dev/null 2>&1 || true; }; \
 	trap cleanup EXIT; \
-	POSTGRES_TEST_PASSWORD="$$test_pw" docker compose -f docker-compose.test.yml up -d --wait --wait-timeout 60 postgres_test; \
-	test_url="postgres://aegispay_test_admin:$${test_pw}@127.0.0.1:5433/aegispay_test?sslmode=disable"; \
+	POSTGRES_TEST_PASSWORD="$$test_val" docker compose -f docker-compose.test.yml up -d --wait --wait-timeout 60 postgres_test; \
+	test_url="postgres://aegispay_test_admin:$${test_val}@127.0.0.1:5433/aegispay_test?sslmode=disable"; \
 	AEGISPAY_TEST_DATABASE_URL="$$test_url" go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract; \
 	AEGISPAY_TEST_DATABASE_URL="$$test_url" go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
 
