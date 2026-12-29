@@ -8,8 +8,9 @@ if ! command -v betterleaks >/dev/null 2>&1; then
 fi
 
 # Capture exit codes of git diff and betterleaks independently (fail-closed on any scanner/config error).
+# --exit-code 10 separates confirmed secret findings (10) from operational/config errors (1).
 git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
-  | betterleaks stdin --git-diff --redact --config .betterleaks.toml
+  | betterleaks stdin --git-diff --redact --exit-code 10 --config .betterleaks.toml
 pipe_statuses=("${PIPESTATUS[@]}")
 diff_status="${pipe_statuses[0]}"
 scan_status="${pipe_statuses[1]}"
@@ -19,7 +20,7 @@ if [ "$diff_status" -ne 0 ]; then
   exit 2
 fi
 
-if [ "$scan_status" -eq 1 ]; then
+if [ "$scan_status" -eq 10 ]; then
   echo "" >&2
   echo "==================================================================" >&2
   echo "BLOCKED: Betterleaks detected a potential secret in staged changes." >&2

@@ -99,16 +99,16 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
 
-      - name: Verify Betterleaks v2 config, clean repo, leak detection (exit 1) & config error (exit 2)
+      - name: Verify Betterleaks v2 config, clean repo, leak detection (exit 10) & config error (exit 1)
         run: |
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
           betterleaks --version
           betterleaks config check --config .betterleaks.toml
           betterleaks fs . --config .betterleaks.toml --redact
           git diff HEAD~1 HEAD --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
-            | betterleaks stdin --git-diff --redact --config .betterleaks.toml
+            | betterleaks stdin --git-diff --redact --exit-code 10 --config .betterleaks.toml
 
-          # Verify exit code 1 on a synthetic test marker using a temporary test rule (no real secrets).
+          # Verify --exit-code 10 separates synthetic leak detection (10) from bad config error (1).
           tmp_cfg="$(mktemp)"
           cat <<'EOF' > "$tmp_cfg"
           [[rules]]
@@ -117,16 +117,16 @@ jobs:
           regex = '''AEGIS_SYNTHETIC_SECRET_[0-9]{8}'''
           EOF
           set +e
-          printf 'token = "AEGIS_SYNTHETIC_SECRET_12345678"\n' | betterleaks stdin --redact --config "$tmp_cfg"
+          printf 'token = "AEGIS_SYNTHETIC_SECRET_12345678"\n' | betterleaks stdin --redact --exit-code 10 --config "$tmp_cfg"
           code_leak=$?
           printf 'bad_top_level = true\n' > "$tmp_cfg"
-          printf 'clean\n' | betterleaks stdin --config "$tmp_cfg"
+          printf 'clean\n' | betterleaks stdin --exit-code 10 --config "$tmp_cfg"
           code_err=$?
           set -e
           rm -f "$tmp_cfg"
-          echo "Betterleaks exit codes -> synthetic leak: ${code_leak} (expected 1), bad config: ${code_err} (expected 2)"
-          test "$code_leak" -eq 1
-          test "$code_err" -eq 2
+          echo "Betterleaks exit codes -> synthetic leak: ${code_leak} (expected 10), bad config: ${code_err} (expected 1)"
+          test "$code_leak" -eq 10
+          test "$code_err" -eq 1
 
       - name: Build distroless container and verify non-root image size
         run: |
