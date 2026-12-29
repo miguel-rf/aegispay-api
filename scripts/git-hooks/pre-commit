@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+if ! command -v betterleaks >/dev/null 2>&1; then
+  echo "ERROR: 'betterleaks' is not installed in PATH."
+  echo "Install it via: go install github.com/betterleaks/betterleaks/v2@latest"
+  exit 1
+fi
+
+# Scan staged changes before they ever reach local commit history or remote push.
+git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
+  | betterleaks stdin --git-diff --redact --config .betterleaks.toml
+
+status=$?
+if [ "$status" -ne 0 ]; then
+  echo ""
+  echo "=================================================================="
+  echo "BLOCKED: Betterleaks detected a potential secret in staged changes."
+  echo "Remove the credential before committing. If it was already pushed,"
+  echo "follow docs/runbooks/secret-leak-revocation.md immediately."
+  echo "=================================================================="
+  exit 1
+fi

@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aegispay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run 'make init-env' to generate local .env secrets}
+      POSTGRES_DB: aegispay
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegispay -d aegispay"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AEGISPAY_LISTEN_ADDR: ":8080"
+      AEGISPAY_DATABASE_URL: "postgres://aegispay:${POSTGRES_PASSWORD}@postgres:5432/aegispay?sslmode=disable"
+      AEGISPAY_JWT_SECRET: ${AEGISPAY_JWT_SECRET:?Run 'make init-env' to generate local .env secrets}
+      AEGISPAY_AUTO_MIGRATE: "true"
+      AEGISPAY_SEED_DEMO: "true"
+      AEGISPAY_DEV_PRINT_DEMO_TOKEN: ${AEGISPAY_DEV_PRINT_DEMO_TOKEN:-false}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  pgdata:
