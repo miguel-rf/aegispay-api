@@ -257,6 +257,8 @@ func TestHTTPPaymentFlowIdempotencyAndAntiBOLA(t *testing.T) {
 type stubContentionStore struct {
 	ledger.Store
 	blockMerchant string
+	blockWrites   bool
+	blockReads    bool
 	enteredCh     chan struct{}
 	releaseCh     chan struct{}
 	forcedErr     error
@@ -266,7 +268,7 @@ func (s *stubContentionStore) CreatePayment(ctx context.Context, merchantID, ide
 	if s.forcedErr != nil {
 		return nil, s.forcedErr
 	}
-	if merchantID == s.blockMerchant {
+	if s.blockWrites && merchantID == s.blockMerchant {
 		s.enteredCh <- struct{}{}
 		<-s.releaseCh
 	}
@@ -277,7 +279,7 @@ func (s *stubContentionStore) ListAuditEvents(ctx context.Context, merchantID st
 	if s.forcedErr != nil {
 		return nil, s.forcedErr
 	}
-	if merchantID == s.blockMerchant {
+	if s.blockReads && merchantID == s.blockMerchant {
 		s.enteredCh <- struct{}{}
 		<-s.releaseCh
 	}
@@ -297,6 +299,7 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	stub := &stubContentionStore{
 		Store:         base,
 		blockMerchant: "noisy-merchant",
+		blockWrites:   true,
 		enteredCh:     make(chan struct{}, 2),
 		releaseCh:     make(chan struct{}),
 	}
@@ -308,7 +311,7 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	bodyA, _ := json.Marshal(ledger.CreatePaymentRequest{SourceAccountID: opA, DestinationAccountID: setA, AmountCents: 100, Currency: "EUR"})
 	bodyB, _ := json.Marshal(ledger.CreatePaymentRequest{SourceAccountID: opB, DestinationAccountID: setB, AmountCents: 100, Currency: "EUR"})
 
-	// Hold noisy-merchant's single slot in flight.
+	// Hold noisy-merchant's single write slot in flight.
 	doneA := make(chan int, 1)
 	go func() {
 		r := doAuthPost(t, ts.URL+"/v1/payments", tokA, "slow-a", bodyA)
@@ -317,12 +320,21 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	}()
 	<-stub.enteredCh
 
-	// Second concurrent request from noisy-merchant gets 429 + Retry-After.
+	// Second concurrent write from noisy-merchant gets 429 + Retry-After.
 	r429 := doAuthPost(t, ts.URL+"/v1/payments", tokA, "burst-a", bodyA)
 	r429.Body.Close()
 	if r429.StatusCode != http.StatusTooManyRequests || r429.Header.Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After for noisy merchant, got status=%d retry-after=%q", r429.StatusCode, r429.Header.Get("Retry-After"))
 	}
+
+	// Noisy merchant's own read bucket remains isolated and succeeds with 200.
+	reqOwnRead, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/accounts", nil)
+	reqOwnRead.Header.Set("Authorization", "Bearer "+tokA)
+	rOwnRead, err := http.DefaultClient.Do(reqOwnRead)
+	if err != nil || rOwnRead.StatusCode != http.StatusOK {
+		t.Fatalf("expected noisy merchant read bucket to stay available during write saturation, got err=%v", err)
+	}
+	rOwnRead.Body.Close()
 
 	// Meanwhile quiet-merchant and /readyz remain completely unaffected.
 	rB := doAuthPost(t, ts.URL+"/v1/payments", tokB, "quiet-b", bodyB)
@@ -341,7 +353,9 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 		t.Fatalf("expected first noisy-merchant payment to finish with 201, got %d", code)
 	}
 
-	// Verify read endpoints (e.g. GET /v1/audit-events) are also governed by the same per-merchant slot limiter.
+	// Verify read endpoints use an independent per-merchant read bucket (read bursts cannot starve writes).
+	stub.blockWrites = false
+	stub.blockReads = true
 	stub.releaseCh = make(chan struct{})
 	doneReadA := make(chan int, 1)
 	go func() {
@@ -367,6 +381,13 @@ func TestPerMerchantFairnessLimiterAnd503Contention(t *testing.T) {
 	rRead429.Body.Close()
 	if rRead429.StatusCode != http.StatusTooManyRequests || rRead429.Header.Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After for noisy merchant concurrent read, got status=%d retry-after=%q", rRead429.StatusCode, rRead429.Header.Get("Retry-After"))
+	}
+
+	// Noisy merchant's own write bucket remains unblocked during read flood (201 Created).
+	rOwnWrite := doAuthPost(t, ts.URL+"/v1/payments", tokA, "write-during-read-flood", bodyA)
+	rOwnWrite.Body.Close()
+	if rOwnWrite.StatusCode != http.StatusCreated {
+		t.Fatalf("expected noisy merchant payment to succeed with 201 while read bucket is saturated, got %d", rOwnWrite.StatusCode)
 	}
 
 	// Quiet merchant read and /readyz remain completely unaffected while noisy merchant floods reads.

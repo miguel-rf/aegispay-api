@@ -6,8 +6,8 @@ info:
     Synthetic European B2B payments & double-entry ledger API built as part of the AegisPay DevSecOps ecosystem.
     In v1, both source and destination accounts must belong to the authenticated merchant_id (SYSTEM is reserved;
     any foreign, treasury, or nonexistent account returns 404). Uses integer minor units (cents), mandatory
-    Idempotency-Key protection, strict tenant isolation (anti-BOLA), per-merchant concurrency fairness across all
-    authenticated endpoints (reads and writes), and transactional audit trails. Synthetic data only — no real cards or money.
+    Idempotency-Key protection, strict tenant isolation (anti-BOLA), per-merchant concurrency fairness with independent
+    read and write buckets across all authenticated endpoints, and transactional audit trails. Synthetic data only — no real cards or money.
 servers:
   - url: http://127.0.0.1:8080
     description: Local / Codespaces development server (HTTP allowed only for loopback)
@@ -208,6 +208,7 @@ paths:
             type: string
             minLength: 1
             maxLength: 128
+            example: "openapi-idem-0001"
           description: Client-generated idempotency key; ASCII control characters (including NUL) are rejected.
       requestBody:
         required: true

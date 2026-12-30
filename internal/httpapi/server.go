@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	MaxRequestBodyBytes             = 1 << 20 // 1 MiB
-	HeaderIdempotencyKey            = "Idempotency-Key"
-	HeaderIdempotentReplay          = "Idempotent-Replayed"
-	DefaultMaxConcurrentPerMerchant = 4
+	MaxRequestBodyBytes                   = 1 << 20 // 1 MiB
+	HeaderIdempotencyKey                  = "Idempotency-Key"
+	HeaderIdempotentReplay                = "Idempotent-Replayed"
+	DefaultMaxConcurrentWritesPerMerchant = 4
+	DefaultMaxConcurrentReadsPerMerchant  = 4
+	DefaultMaxConcurrentPerMerchant       = DefaultMaxConcurrentWritesPerMerchant
 
 	readyzTimeout    = 3 * time.Second
 	readQueryTimeout = 5 * time.Second
@@ -31,14 +33,16 @@ const (
 
 // Server wires HTTP handlers, security headers, per-merchant fairness limiting, security logging, and JWT auth.
 type Server struct {
-	store                   ledger.Store
-	auth                    *auth.Authenticator
-	logger                  *slog.Logger
-	mux                     *http.ServeMux
-	maxConcurrentPerAccount int
+	store               ledger.Store
+	auth                *auth.Authenticator
+	logger              *slog.Logger
+	mux                 *http.ServeMux
+	maxConcurrentWrites int
+	maxConcurrentReads  int
 
-	inFlightMu sync.Mutex
-	inFlight   map[string]int
+	inFlightMu     sync.Mutex
+	inFlightWrites map[string]int
+	inFlightReads  map[string]int
 }
 
 // NewServer constructs a hardened HTTP handler for the AegisPay API.
@@ -47,24 +51,39 @@ func NewServer(store ledger.Store, authenticator *auth.Authenticator, logger *sl
 		logger = slog.Default()
 	}
 	s := &Server{
-		store:                   store,
-		auth:                    authenticator,
-		logger:                  logger,
-		mux:                     http.NewServeMux(),
-		maxConcurrentPerAccount: DefaultMaxConcurrentPerMerchant,
-		inFlight:                make(map[string]int),
+		store:               store,
+		auth:                authenticator,
+		logger:              logger,
+		mux:                 http.NewServeMux(),
+		maxConcurrentWrites: DefaultMaxConcurrentWritesPerMerchant,
+		maxConcurrentReads:  DefaultMaxConcurrentReadsPerMerchant,
+		inFlightWrites:      make(map[string]int),
+		inFlightReads:       make(map[string]int),
 	}
 	s.registerRoutes()
 	return s
 }
 
-// SetMaxConcurrentPerMerchant overrides the per-merchant concurrent payment limit (primarily for tests/tuning).
+// SetMaxConcurrentPerMerchant overrides both per-merchant read and write concurrency limits (primarily for tests/tuning).
 func (s *Server) SetMaxConcurrentPerMerchant(n int) {
 	if n > 0 {
 		s.inFlightMu.Lock()
-		s.maxConcurrentPerAccount = n
+		s.maxConcurrentWrites = n
+		s.maxConcurrentReads = n
 		s.inFlightMu.Unlock()
 	}
+}
+
+// SetMaxConcurrentLimits overrides per-merchant write and read concurrency limits independently.
+func (s *Server) SetMaxConcurrentLimits(writes, reads int) {
+	s.inFlightMu.Lock()
+	if writes > 0 {
+		s.maxConcurrentWrites = writes
+	}
+	if reads > 0 {
+		s.maxConcurrentReads = reads
+	}
+	s.inFlightMu.Unlock()
 }
 
 // Handler returns the root http.Handler with defensive security headers applied.
@@ -82,23 +101,38 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /v1/audit-events", s.requireAuth(http.HandlerFunc(s.handleListAuditEvents)))
 }
 
-func (s *Server) acquireMerchantSlot(merchantID string) bool {
+func isWriteMethod(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead
+}
+
+func (s *Server) acquireMerchantSlot(merchantID string, isWrite bool) bool {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
-	if s.inFlight[merchantID] >= s.maxConcurrentPerAccount {
+	if isWrite {
+		if s.inFlightWrites[merchantID] >= s.maxConcurrentWrites {
+			return false
+		}
+		s.inFlightWrites[merchantID]++
+		return true
+	}
+	if s.inFlightReads[merchantID] >= s.maxConcurrentReads {
 		return false
 	}
-	s.inFlight[merchantID]++
+	s.inFlightReads[merchantID]++
 	return true
 }
 
-func (s *Server) releaseMerchantSlot(merchantID string) {
+func (s *Server) releaseMerchantSlot(merchantID string, isWrite bool) {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
-	if cur := s.inFlight[merchantID]; cur <= 1 {
-		delete(s.inFlight, merchantID)
+	bucket := s.inFlightReads
+	if isWrite {
+		bucket = s.inFlightWrites
+	}
+	if cur := bucket[merchantID]; cur <= 1 {
+		delete(bucket, merchantID)
 	} else {
-		s.inFlight[merchantID] = cur - 1
+		bucket[merchantID] = cur - 1
 	}
 }
 
@@ -137,9 +171,15 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired token")
 			return
 		}
-		if !s.acquireMerchantSlot(claims.MerchantID) {
+		isWrite := isWriteMethod(r.Method)
+		if !s.acquireMerchantSlot(claims.MerchantID, isWrite) {
+			bucket := "read"
+			if isWrite {
+				bucket = "write"
+			}
 			s.logger.Warn("security.rate_limited",
 				"merchant_id", claims.MerchantID,
+				"bucket", bucket,
 				"method", r.Method,
 				"path", r.URL.Path,
 				"remote_addr", r.RemoteAddr,
@@ -148,7 +188,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusTooManyRequests, "too_many_requests", "too many concurrent requests for merchant")
 			return
 		}
-		defer s.releaseMerchantSlot(claims.MerchantID)
+		defer s.releaseMerchantSlot(claims.MerchantID, isWrite)
 
 		ctx := auth.ContextWithMerchantID(r.Context(), claims.MerchantID)
 		next.ServeHTTP(w, r.WithContext(ctx))

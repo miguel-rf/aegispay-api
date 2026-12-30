@@ -8,7 +8,7 @@
 
 ## 0. Prerrequisito operativo (entorno regulado real)
 
-* Antes de entrar en operación real como entidad de pago supervisada en España, la entidad debe disponer de **alta previa activa en el servicio PIR (Portal de Incidentes y Riesgos)** de la Sede Electrónica del Banco de España para poder cursar notificaciones DORA dentro de plazo (y credenciales válidas en la Plataforma Única de Notificación CRA para `aegispay-cli` / `pkg/sdk`).
+* Antes de entrar en operación real como entidad de pago supervisada en España, la entidad debe disponer de **alta previa activa en el servicio PIR** de la Sede Electrónica del Banco de España para poder cursar notificaciones DORA dentro de plazo (y credenciales válidas en la Plataforma Única de Notificación CRA para `aegispay-cli` / `pkg/sdk`).
 
 ---
 
