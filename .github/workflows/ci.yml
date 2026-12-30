@@ -10,8 +10,11 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -21,6 +24,8 @@ jobs:
   go-test-and-lint:
     name: Go Format, Vet, Modules & Unit/Race Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +36,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          cache: false
 
       - name: Check formatting (gofmt)
         run: |
@@ -73,12 +79,25 @@ jobs:
           test "${line_count}" -eq 1
           [[ "${tok}" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]
 
+      - name: Audit workflows with actionlint v1.7.12 and zizmor v1.34.0 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint -color
+
+          curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/zizmor.tar.gz
+          echo "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50  /tmp/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/zizmor.tar.gz -C /tmp
+          /tmp/zizmor --offline --persona=auditor .github/workflows/
+
   postgres-integration:
     name: PostgreSQL 17 ACID, Least-Privilege Role & E2E Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: aegispay_admin
           POSTGRES_PASSWORD: ci_admin_test_password_2026 # betterleaks:allow
@@ -100,6 +119,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          cache: false
 
       - name: Run PostgresStore contract, migrations, RLS, column grants, trigger & reconciliation tests
         env:
@@ -118,6 +138,8 @@ jobs:
   security-and-container:
     name: govulncheck, Betterleaks v2 & Distroless Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,6 +151,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          cache: false
 
       - name: Run govulncheck (reachability analysis)
         run: |

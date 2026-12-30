@@ -7,10 +7,22 @@
   "block_on_critical_unknown_patched": true,
   "block_on_high_reachable_patched": true,
   "block_on_high_reachable_unpatched": false,
+  "block_on_high_unknown_patched": false,
+  "block_on_reachable_unknown_severity": true,
   "block_on_sast_high_or_critical": true,
   "block_on_misconfig_high_or_critical": true,
   "fail_closed_on_mandatory_scanner": true,
+  "fail_closed_on_kev_unavailable": true,
   "never_baseline_secrets": true,
   "never_baseline_kev": true,
-  "epss_review_threshold": 0.10
+  "allow_vex_on_kev": false,
+  "allow_exception_on_kev": false,
+  "max_exception_days": 90,
+  "epss_review_threshold": 0.10,
+  "required_scanners": [
+    "betterleaks",
+    "govulncheck",
+    "trivy",
+    "semgrep"
+  ]
 }
