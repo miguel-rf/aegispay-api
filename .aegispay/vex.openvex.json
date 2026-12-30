@@ -1,0 +1,8 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://aegispay.invalid/vex/aegispay-api",
+  "author": "AegisPay Security Engineering",
+  "timestamp": "2026-12-30T00:00:00Z",
+  "version": 1,
+  "statements": []
+}
