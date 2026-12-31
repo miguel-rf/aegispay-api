@@ -20,7 +20,7 @@ jobs:
     name: ASPM Golden Gate
     permissions:
       contents: read
-    uses: miguel-rf/aegispay-golden-pipelines/.github/workflows/go-service-pr-gate.yml@f6632285e3032f8b7bcf412d6ee1d7ae5c0bcd6c # v0.1.1
+    uses: miguel-rf/aegispay-golden-pipelines/.github/workflows/go-service-pr-gate.yml@1dd0c83a30a8fd8f8c0e45dad74ae6f4e18ef375 # v0.1.2
     with:
       go_version: "1.27.x"
       product_id: "pkg:golang/github.com/miguel-rf/aegispay-api"
@@ -29,14 +29,14 @@ jobs:
       vex_path: ".aegispay/vex.openvex.json"
       betterleaks_config: ".betterleaks.toml"
       sec_engine_ref: "997d314022f0847e9f7b1e6fb7d894a889341b10" # v0.1.1
-      rules_ref: "f6632285e3032f8b7bcf412d6ee1d7ae5c0bcd6c" # v0.1.1
+      rules_ref: "1dd0c83a30a8fd8f8c0e45dad74ae6f4e18ef375" # v0.1.2
       offline_intel: false
 
   zap-openapi-dast:
     name: OWASP ZAP DAST
     permissions:
       contents: read
-    uses: miguel-rf/aegispay-golden-pipelines/.github/workflows/api-dast-zap.yml@f6632285e3032f8b7bcf412d6ee1d7ae5c0bcd6c # v0.1.1
+    uses: miguel-rf/aegispay-golden-pipelines/.github/workflows/api-dast-zap.yml@1dd0c83a30a8fd8f8c0e45dad74ae6f4e18ef375 # v0.1.2
     with:
       go_version: "1.27.x"
       openapi_path: "api/openapi.yaml"
