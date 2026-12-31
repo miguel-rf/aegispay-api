@@ -101,7 +101,7 @@ jobs:
         image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: aegispay_admin
-          POSTGRES_PASSWORD: ci_admin_test_password_2026 # betterleaks:allow
+          POSTGRES_PASSWORD: ci_admin_test_password_2026
           POSTGRES_DB: aegispay_test
         ports:
           - 5432:5432
@@ -125,14 +125,14 @@ jobs:
 
       - name: Run PostgresStore contract, migrations, RLS, column grants, trigger & reconciliation tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable" # betterleaks:allow
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable"
         run: |
           set -euo pipefail
           go test -race -count=1 -v ./internal/ledger -run TestPostgresStoreContract
 
       - name: Run SDK -> HTTP -> PostgreSQL (as aegispay_test_app) end-to-end tests
         env:
-          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable" # betterleaks:allow
+          AEGISPAY_TEST_DATABASE_URL: "postgres://aegispay_admin:ci_admin_test_password_2026@127.0.0.1:5432/aegispay_test?sslmode=disable"
         run: |
           set -euo pipefail
           go test -race -count=1 -v ./pkg/sdk -run TestSDKToPostgresEndToEnd
