@@ -36,6 +36,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          check-latest: true
           cache: false
 
       - name: Check formatting (gofmt)
@@ -119,6 +120,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          check-latest: true
           cache: false
 
       - name: Run PostgresStore contract, migrations, RLS, column grants, trigger & reconciliation tests
@@ -151,13 +153,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          check-latest: true
           cache: false
 
       - name: Run govulncheck (reachability analysis)
         run: |
           set -euo pipefail
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          govulncheck ./...
+          GOWORK=off govulncheck ./...
 
       - name: Verify Betterleaks v2 config, workspace, commit range & pre-commit hook self-test
         env:
@@ -172,7 +175,7 @@ jobs:
           betterleaks config check --config .betterleaks.toml
 
           # 1) Full current working tree scan (fail-closed: 10=finding, 1=config/runtime error).
-          betterleaks fs . --config .betterleaks.toml --redact --exit-code 10
+          betterleaks fs . --config .betterleaks.toml --no-allow-signatures --ignore-file .aegispay/betterleaks.ignore --redact --exit-code 10
 
           # 2) Full commit-range scan for PRs and pushes (covers all intermediate commits, not just HEAD~1..HEAD).
           ZERO_SHA="0000000000000000000000000000000000000000"
@@ -188,7 +191,7 @@ jobs:
 
           if [ -n "${SCAN_RANGE}" ]; then
             echo "Scanning commit range with Betterleaks git: ${SCAN_RANGE}"
-            betterleaks git . --revision="${SCAN_RANGE}" --config .betterleaks.toml --redact --exit-code 10
+            betterleaks git . --revision="${SCAN_RANGE}" --config .betterleaks.toml --no-allow-signatures --ignore-file .aegispay/betterleaks.ignore --redact --exit-code 10
           fi
 
           # 3) Direct end-to-end self-test of scripts/git-hooks/pre-commit in an isolated temp repo.
