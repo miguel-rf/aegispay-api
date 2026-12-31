@@ -1,0 +1,3 @@
+# Approved synthetic CI PostgreSQL test password (ci_admin_test_password_2026 in .github/workflows/ci.yml).
+# Plain SHA-256 of exact match.value bytes (Betterleaks v2 --ignore-file format; governs H-17 without inline markers).
+5db93b0983b56711f082dfd88cd40bb27ba1b44a4e249ee2225b13004502092f
